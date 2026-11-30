@@ -4,7 +4,7 @@
 const REALTIME_CONFIG = {
   enabled: true,
   supabaseUrl: "https://hxvxpkhlrxvushlvtrzy.supabase.co",
-  supabaseAnonKey: "sb_publishable_E6m0WuH1V5XjfOKAhjhMQ_PZZZT_io",
+  supabaseAnonKey: "sb_publishable__E6m0WuH1V5XjfOKAhjhMQ_PZZZT_io",
   sendIntervalMs: 180, // 게이트웨이 요청 폭주 완화를 위한 전송 간격
   heartbeatIntervalMs: 6000, // 접속 유지용 하트비트 간격
 };
