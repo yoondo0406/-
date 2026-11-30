@@ -6,6 +6,7 @@ const REALTIME_CONFIG = {
   supabaseUrl: "https://hxvxpkhlrxvushlvtrzy.supabase.co",
   supabaseAnonKey: "sb_publishable_E6m0WuH1V5XjfOKAhjhMQ_PZZZT_io",
   sendIntervalMs: 50, // 약 20fps 전송 (동시 그림자 반응성 향상)
+  heartbeatIntervalMs: 2500, // 접속 유지용 가벼운 하트비트 간격
 };
 
 // 매번 초대 링크를 보내지 않고 함께 머무는 고정 방 기본값
@@ -26,11 +27,13 @@ const clientId =
 const roomId = resolveRoomId();
 
 let realtimeChannel = null;
+let channelSubscribed = false;
 let peerConnected = false;
 let peerLampLit = false;
 let lastPeerSeenTime = 0;
 let lastBroadcastTime = 0;
 let lastTrailBroadcastTime = 0;
+let lastHeartbeatSentTime = 0;
 
 // ==========================================
 // 2. 카메라 & 손 관절 상태 (조명 상태와 연동)
@@ -563,7 +566,6 @@ function bindFastTap(btn, handler) {
   });
 }
 
-// 편지 봉투 클릭 시 [안부 남기기 / 우체통에 넣기], 우체통 로고 클릭 시 [아카이빙 기록 목록] 표시
 function syncEnvelopeAndStatusUi() {
   const hiddenTopLabels = [
     "혼자",
@@ -618,7 +620,6 @@ function syncEnvelopeAndStatusUi() {
     }
   });
 
-  // 1) 편지 봉투 전용 액션 바 (안부 남기기 / 우체통에 넣기)
   let actionBar = document.getElementById("envelope-nod-popover");
   if (!actionBar) {
     actionBar = document.createElement("div");
@@ -695,7 +696,6 @@ function syncEnvelopeAndStatusUi() {
       : "rgba(255, 244, 232, 0.12)";
   }
 
-  // 2) 우체통 로고 전용 아카이빙 보관함 패널
   let mailboxPanel = document.getElementById("mailbox-archive-popover");
   if (!mailboxPanel) {
     mailboxPanel = document.createElement("div");
@@ -1148,7 +1148,7 @@ async function processVideoFrame() {
 }
 
 // ==========================================
-// 5. 무료 실시간 방 동기화 (Supabase Broadcast)
+// 5. 무료 실시간 방 동기화 (Supabase Broadcast + 하트비트)
 // ==========================================
 function triggerPeerEntryReplayIfNeeded() {
   if (!autoReplayedForPeer) {
@@ -1212,6 +1212,27 @@ function applyRemoteEffect(effectType, ex, ey, count = 6, ratio = 1) {
   }
 }
 
+function sendPresenceHeartbeat(force = false) {
+  if (!realtimeChannel || !channelSubscribed) return;
+  const now = millis();
+  if (
+    !force &&
+    now - lastHeartbeatSentTime < REALTIME_CONFIG.heartbeatIntervalMs
+  ) {
+    return;
+  }
+  lastHeartbeatSentTime = now;
+  realtimeChannel.send({
+    type: "broadcast",
+    event: "presence_ping",
+    payload: {
+      sender: clientId,
+      lampOn: lampOn && !isLampFadingOut,
+      ts: Date.now(),
+    },
+  });
+}
+
 function initRealtimeRoom() {
   if (
     !REALTIME_CONFIG.enabled ||
@@ -1219,6 +1240,7 @@ function initRealtimeRoom() {
     !REALTIME_CONFIG.supabaseAnonKey ||
     typeof supabase === "undefined"
   ) {
+    console.warn("[shadow-nod] Supabase SDK 또는 설정이 준비되지 않았습니다.");
     return;
   }
 
@@ -1231,18 +1253,31 @@ function initRealtimeRoom() {
     config: { broadcast: { self: false } },
   });
 
+  const markPeerActive = (remoteLampLit = null) => {
+    const wasDisconnected = !peerConnected;
+    peerConnected = true;
+    appMode = "together";
+    if (typeof remoteLampLit === "boolean") {
+      peerLampLit = remoteLampLit;
+    }
+    lastPeerSeenTime = millis();
+    if (wasDisconnected && lampOn) {
+      resetLampSessionTimer();
+    }
+    if (wasDisconnected) {
+      triggerPeerEntryReplayIfNeeded();
+      sendPresenceHeartbeat(true);
+    }
+  };
+
   realtimeChannel
+    .on("broadcast", { event: "presence_ping" }, ({ payload }) => {
+      if (!payload || payload.sender === clientId) return;
+      markPeerActive(Boolean(payload.lampOn));
+    })
     .on("broadcast", { event: "hand_update" }, ({ payload }) => {
       if (!payload || payload.sender === clientId) return;
-      const wasDisconnected = !peerConnected;
-      peerConnected = true;
-      appMode = "together";
-      peerLampLit = Boolean(payload.lampOn);
-      lastPeerSeenTime = millis();
-
-      if (wasDisconnected && lampOn) {
-        resetLampSessionTimer();
-      }
+      markPeerActive(Boolean(payload.lampOn));
 
       if (typeof payload.nx === "number" && typeof payload.ny === "number") {
         friendHand.hasRemote = true;
@@ -1321,16 +1356,10 @@ function initRealtimeRoom() {
         middleFingerFlickerUntil = millis() + 500;
         spawnMiddleFingerSparks(fx, fy);
       }
-
-      if (wasDisconnected) {
-        triggerPeerEntryReplayIfNeeded();
-      }
     })
     .on("broadcast", { event: "effect_trigger" }, ({ payload }) => {
       if (!payload || payload.sender === clientId) return;
-      peerConnected = true;
-      appMode = "together";
-      lastPeerSeenTime = millis();
+      markPeerActive();
       const ex = constrain(payload.nx ?? 0.5, 0, 1) * width;
       const ey = constrain(payload.ny ?? 0.5, 0, 1) * height;
       const efRatio = max(0.35, lampLightRatio || 1);
@@ -1344,24 +1373,14 @@ function initRealtimeRoom() {
     })
     .on("broadcast", { event: "lamp_sync" }, ({ payload }) => {
       if (!payload || payload.sender === clientId) return;
-      const wasDisconnected = !peerConnected;
-      peerConnected = true;
-      appMode = "together";
-      peerLampLit = Boolean(payload.lampOn);
-      lastPeerSeenTime = millis();
-
-      if (lampOn && (wasDisconnected || payload.lampOn)) {
-        resetLampSessionTimer();
-      }
-      if (wasDisconnected) {
-        triggerPeerEntryReplayIfNeeded();
-      }
+      markPeerActive(Boolean(payload.lampOn));
       if (payload.lampOn) {
         setWhisper("friend lit lamp");
       }
     })
     .on("broadcast", { event: "nod_saved" }, ({ payload }) => {
       if (!payload || payload.sender === clientId) return;
+      markPeerActive();
       if (Array.isArray(payload.clip) && payload.clip.length > 0) {
         const incoming = {
           id:
@@ -1378,14 +1397,18 @@ function initRealtimeRoom() {
       }
     })
     .subscribe((status) => {
-      if (status === "SUBSCRIBED") {
+      channelSubscribed = status === "SUBSCRIBED";
+      if (channelSubscribed) {
         setWhisper(`room ${roomId}`);
+        sendPresenceHeartbeat(true);
+      } else {
+        console.warn("[shadow-nod] Realtime channel status:", status);
       }
     });
 }
 
 function broadcastHandState(hand, gestureName = null) {
-  if (!realtimeChannel || !hand || !hand.center) return;
+  if (!realtimeChannel || !channelSubscribed || !hand || !hand.center) return;
   const now = millis();
   if (
     !gestureName &&
@@ -1421,7 +1444,7 @@ function broadcastHandState(hand, gestureName = null) {
 }
 
 function broadcastEffect(effectType, x, y, count = 6, throttleMs = 0) {
-  if (!realtimeChannel) return;
+  if (!realtimeChannel || !channelSubscribed) return;
   const now = millis();
   if (throttleMs > 0 && now - lastTrailBroadcastTime < throttleMs) {
     return;
@@ -1443,7 +1466,7 @@ function broadcastEffect(effectType, x, y, count = 6, throttleMs = 0) {
 }
 
 function broadcastLampLit() {
-  if (!realtimeChannel) return;
+  if (!realtimeChannel || !channelSubscribed) return;
   realtimeChannel.send({
     type: "broadcast",
     event: "lamp_sync",
@@ -1455,7 +1478,14 @@ function broadcastLampLit() {
 }
 
 function broadcastNodSaved(entry) {
-  if (!realtimeChannel || !entry || !Array.isArray(entry.frames)) return;
+  if (
+    !realtimeChannel ||
+    !channelSubscribed ||
+    !entry ||
+    !Array.isArray(entry.frames)
+  ) {
+    return;
+  }
   realtimeChannel.send({
     type: "broadcast",
     event: "nod_saved",
@@ -1532,7 +1562,6 @@ function recordNodEffect(effectType, x, y, count = 4) {
   });
 }
 
-// [안부 남기기] 버튼: 녹화 시작 (버튼 바는 계속 유지)
 function startRecordingNod() {
   envelopeMenuOpen = true;
   mailboxDrawerOpen = false;
@@ -1551,7 +1580,6 @@ function startRecordingNod() {
   setWhisper("recording...");
 }
 
-// [우체통에 넣기] 버튼: 기존 기록을 지우지 않고 우체통 아카이브에 누적 저장
 function saveRecordedNod() {
   if (draftClip.length > 0) {
     const newEntry = {
@@ -1615,7 +1643,6 @@ function captureNodFrame(hand, didWave) {
   }
 }
 
-// 우체통 목록에서 선택한 영상기록 재생
 function playArchivedNodById(entryId) {
   const found = nodArchive.find((item) => item.id === entryId);
   if (!found || !Array.isArray(found.frames) || found.frames.length === 0) {
@@ -1706,7 +1733,7 @@ function updateReplayNod(ratio) {
 }
 
 // ==========================================
-// 6-B. 제스처 판별 & 빛 효과 (검지 궤적 / 브이 별 / 검지 터치 광채 / 손목 X크로스 깃털 / 반쪽 하트 합체 / 스파크)
+// 6-B. 제스처 판별 & 빛 효과
 // ==========================================
 function isVictorySign(hand) {
   if (!hand || !hand.points || hand.points.length < 21 || !hand.isWebcam) {
@@ -1729,7 +1756,6 @@ function isVictorySign(hand) {
   );
 }
 
-// 손가락 끝을 둥글게 구부려 하트 반쪽을 만드는 손모양 판별
 function isHalfHeartPose(hand) {
   if (!hand || !hand.points || hand.points.length < 21) return false;
   if (!hand.isWebcam) return false;
@@ -2009,7 +2035,6 @@ function updateJointAndEasterEffects(hand, ratio) {
     }
   }
 
-  // 상대방이 실제로 접속해 함께 있을 때만 합작 제스처 발동
   const canTriggerJointEffect =
     lampOn &&
     ratio > 0 &&
@@ -2028,7 +2053,6 @@ function updateJointAndEasterEffects(hand, ratio) {
     const friendIndex = createVector(friendHand.indexX, friendHand.indexY);
     const dIndexTips = dist(myIndex.x, myIndex.y, friendIndex.x, friendIndex.y);
 
-    // 2. 상대방과 검지 손가락끼리 닿았을 때 -> 강한 빛이 퍼져나옴
     if (
       dIndexTips < max(34, minDim * 0.068) &&
       millis() - lastIndexTouchTime > 1200
@@ -2043,7 +2067,6 @@ function updateJointAndEasterEffects(hand, ratio) {
       setWhisper("index light");
     }
 
-    // 3. 상대방과 손목이 겹쳐 X자로 크로스되었을 때 -> 새 깃털
     const myWrist = hand.points[0];
     const friendWrist = createVector(friendHand.wristX, friendHand.wristY);
     const dWrists = dist(myWrist.x, myWrist.y, friendWrist.x, friendWrist.y);
@@ -2071,7 +2094,6 @@ function updateJointAndEasterEffects(hand, ratio) {
       setWhisper("feather shadow");
     }
 
-    // 4. 손모양을 구부려 하트 반쪽을 만들었을 때 상대방과 손을 겹쳐 하트를 만들면 -> 하트모양 효과
     const dHands = dist(
       hand.center.x,
       hand.center.y,
@@ -2159,10 +2181,12 @@ function updateJointAndEasterEffects(hand, ratio) {
 }
 
 // ==========================================
-// 7. 메인 렌더링 루프 (3분 자동 소등·타이머 미표시 하단 alone/together)
+// 7. 메인 렌더링 루프
 // ==========================================
 function draw() {
   background(7, 11, 20);
+
+  sendPresenceHeartbeat(false);
 
   if (peerConnected && millis() - lastPeerSeenTime > 12000) {
     peerConnected = false;
@@ -2859,7 +2883,6 @@ function drawCuteStarShape(outerR, innerR, points = 5) {
   endShape(CLOSE);
 }
 
-// 오른쪽 상단 별 그래픽: 상대방이 들어와 있을 때만 회전하며 반짝이고, 미접속 시엔 가만히 꺼진 상태
 function drawTopRightStarGraphic() {
   const star = getTopRightStarCenter();
   const isActive = peerConnected && peerPresenceGlow > 0.02;
@@ -2895,7 +2918,6 @@ function drawTopRightStarGraphic() {
   pop();
 }
 
-// 오른쪽 상단 별 아래 편지 봉투(안부 남기기·우체통 넣기) 버튼
 function drawTopRightEnvelopeButton() {
   const env = getTopRightEnvelopeCenter();
   const isHover = dist(mouseX, mouseY, env.x, env.y) <= env.r + 8;
@@ -2961,7 +2983,6 @@ function drawTopRightEnvelopeButton() {
   pop();
 }
 
-// 편지 봉투 아래 뽀짝한 우체통 로고 (아카이빙 보관함 열기 · 새 기록 빨간 점 표시)
 function drawTopRightMailboxLogo() {
   const box = getTopRightMailboxCenter();
   const isHover = dist(mouseX, mouseY, box.x, box.y) <= box.r + 8;
