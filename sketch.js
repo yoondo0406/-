@@ -15,6 +15,9 @@ const DEFAULT_ROOM_ID = "our-night-room";
 const LAMP_DURATION_MS = 3 * 60 * 1000;
 const LAMP_FADE_OUT_MS = 2200;
 
+// 검지 손가락 궤적 유지 시간: 5초 뒤 자연스럽게 소멸
+const TRAIL_LIFETIME_MS = 5000;
+
 const clientId =
   "user_" +
   Math.random().toString(36).slice(2, 8) +
@@ -44,17 +47,6 @@ let lastHandSeenTime = 0;
 // 오프스크린 단일 그림자 레이어 & 파스텔 패브릭 벽지 타일
 let shadowLayer;
 let wallpaperTile;
-
-// 벽면 정사각형 액자 3개 상태 & 저장 키
-const WALL_FRAMES_STORAGE_KEY = `shadow_room_frames_${roomId}`;
-const NUM_WALL_FRAMES = 3;
-let wallFrames = [
-  { dataUrl: null, img: null, hoverGlow: 0 },
-  { dataUrl: null, img: null, hoverGlow: 0 },
-  { dataUrl: null, img: null, hoverGlow: 0 },
-];
-let frameFileInput = null;
-let activeFramePickIndex = -1;
 
 // 작은 창문 & 바깥 밤하늘 상태
 let windowStars = [];
@@ -112,7 +104,9 @@ let wasOverlapping = false;
 let lampHoverGlow = 0;
 let peerPresenceGlow = 0;
 let envelopeHoverGlow = 0;
+let mailboxHoverGlow = 0;
 let envelopeMenuOpen = false;
+let mailboxDrawerOpen = false;
 
 // 추가 기능 상태: 뽀짝 부엉이 & 오르골 사운드 / 합작 빛 효과(하트·새) / 이스터 에그(스파크)
 let healingAudio = null;
@@ -125,15 +119,17 @@ let lastMiddleFingerTime = 0;
 let middleFingerFlickerUntil = 0;
 
 // ==========================================
-// 3. 비동기 안부 녹화·저장 & 재생
+// 3. 비동기 안부 녹화·우체통 아카이빙 & 재생
 // ==========================================
-const NOD_STORAGE_KEY = `shadow_nod_clip_${roomId}`;
+const NOD_ARCHIVE_KEY = `shadow_nod_archive_${roomId}`;
 const NOD_UNREAD_KEY = `shadow_nod_unread_${roomId}`;
-const MAX_RECORD_FRAMES = 300; // 약 10초 분량(30fps 기준)
+const MAX_RECORD_FRAMES = 900; // 약 30초 분량(30fps 기준)
+const MAX_ARCHIVE_ITEMS = 24;
 
 let isRecordingNod = false;
 let isReplayingNod = false;
-let recordedClip = [];
+let nodArchive = []; // { id, createdAt, frames }
+let activeReplayClip = [];
 let draftClip = [];
 let pendingNodEffects = [];
 let replayIndex = 0;
@@ -357,198 +353,7 @@ function resolveRoomId() {
 }
 
 // ==========================================
-// 3-C. 벽면 정사각형 액자 3개(사진 넣기·교체·저장)
-// ==========================================
-function initWallFramePicker() {
-  if (frameFileInput) return;
-  frameFileInput = document.createElement("input");
-  frameFileInput.type = "file";
-  frameFileInput.accept = "image/*";
-  frameFileInput.style.display = "none";
-
-  frameFileInput.addEventListener("change", (e) => {
-    const file = e.target.files && e.target.files[0];
-    const targetIdx = activeFramePickIndex;
-    frameFileInput.value = "";
-    activeFramePickIndex = -1;
-
-    if (!file || targetIdx < 0 || targetIdx >= NUM_WALL_FRAMES) return;
-
-    const reader = new FileReader();
-    reader.onload = () => {
-      const imgEl = new Image();
-      imgEl.onload = () => {
-        const resizedDataUrl = resizeImageToSquareDataUrl(imgEl, 420, 0.82);
-        wallFrames[targetIdx].dataUrl = resizedDataUrl;
-        wallFrames[targetIdx].img = loadImage(resizedDataUrl);
-        saveWallFramesToStorage();
-        setWhisper("frame updated");
-      };
-      imgEl.src = reader.result;
-    };
-    reader.readAsDataURL(file);
-  });
-
-  document.body.appendChild(frameFileInput);
-}
-
-function resizeImageToSquareDataUrl(imgEl, maxSize = 420, quality = 0.82) {
-  const canvas = document.createElement("canvas");
-  canvas.width = maxSize;
-  canvas.height = maxSize;
-  const ctx = canvas.getContext("2d");
-
-  const sw = imgEl.naturalWidth || imgEl.width || maxSize;
-  const sh = imgEl.naturalHeight || imgEl.height || maxSize;
-  const side = Math.min(sw, sh);
-  const sx = (sw - side) * 0.5;
-  const sy = (sh - side) * 0.5;
-
-  ctx.drawImage(imgEl, sx, sy, side, side, 0, 0, maxSize, maxSize);
-  try {
-    return canvas.toDataURL("image/jpeg", quality);
-  } catch (e) {
-    return canvas.toDataURL("image/png");
-  }
-}
-
-function loadWallFramesFromStorage() {
-  try {
-    const raw = localStorage.getItem(WALL_FRAMES_STORAGE_KEY);
-    if (!raw) return;
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return;
-
-    for (let i = 0; i < NUM_WALL_FRAMES; i++) {
-      const item = parsed[i];
-      if (item && typeof item.dataUrl === "string" && item.dataUrl.length > 0) {
-        wallFrames[i].dataUrl = item.dataUrl;
-        wallFrames[i].img = loadImage(item.dataUrl);
-      }
-    }
-  } catch (e) {}
-}
-
-function saveWallFramesToStorage() {
-  try {
-    const payload = wallFrames.map((f) => ({ dataUrl: f.dataUrl || null }));
-    localStorage.setItem(WALL_FRAMES_STORAGE_KEY, JSON.stringify(payload));
-  } catch (e) {
-    setWhisper("storage full");
-  }
-}
-
-function openFramePhotoPicker(index) {
-  initWallFramePicker();
-  activeFramePickIndex = index;
-  frameFileInput.click();
-}
-
-function getWallFrameRects() {
-  const maxSpan = min(width - 190, 420);
-  const gap = max(14, min(26, maxSpan * 0.065));
-  const size = constrain(floor((maxSpan - gap * 2) / 3), 58, 96);
-  const totalW = size * 3 + gap * 2;
-  const startX = (width - totalW) * 0.5;
-  const topY = 30;
-
-  const rects = [];
-  for (let i = 0; i < NUM_WALL_FRAMES; i++) {
-    rects.push({
-      index: i,
-      x: startX + i * (size + gap),
-      y: topY,
-      size,
-    });
-  }
-  return rects;
-}
-
-function drawWallFrames(ratio) {
-  const rects = getWallFrameRects();
-  const lightBoost = lerp(0.32, 1.0, ratio);
-
-  for (const r of rects) {
-    const frame = wallFrames[r.index];
-    const isHover =
-      mouseX >= r.x &&
-      mouseX <= r.x + r.size &&
-      mouseY >= r.y &&
-      mouseY <= r.y + r.size;
-    frame.hoverGlow = lerp(frame.hoverGlow, isHover ? 1 : 0, 0.16);
-
-    push();
-    const lift = -frame.hoverGlow * 2.5;
-    translate(r.x, r.y + lift);
-
-    const ctx = drawingContext;
-    ctx.save();
-    ctx.shadowColor = `rgba(4, 7, 14, ${lerp(0.55, 0.36, ratio)})`;
-    ctx.shadowBlur = 14 + frame.hoverGlow * 5;
-    ctx.shadowOffsetX = 0;
-    ctx.shadowOffsetY = 5;
-
-    const borderCol = lerpColor(
-      color(68, 62, 58, 225),
-      color(178, 152, 118, 245),
-      ratio,
-    );
-    fill(borderCol);
-    stroke(235, 218, 192, (75 + frame.hoverGlow * 95) * lightBoost);
-    strokeWeight(1.2);
-    rect(0, 0, r.size, r.size, 4);
-    ctx.restore();
-
-    const pad = max(5, floor(r.size * 0.085));
-    const innerSize = r.size - pad * 2;
-
-    fill(lerpColor(color(24, 29, 42), color(236, 228, 214), ratio));
-    noStroke();
-    rect(pad, pad, innerSize, innerSize, 2);
-
-    const picPad = max(2, floor(innerSize * 0.06));
-    const picSize = innerSize - picPad * 2;
-    const picX = pad + picPad;
-    const picY = pad + picPad;
-
-    if (frame.img) {
-      push();
-      const tintAlpha = lerp(115, 250, ratio);
-      tint(255, tintAlpha);
-      image(frame.img, picX, picY, picSize, picSize);
-      noTint();
-
-      if (ratio < 0.85) {
-        fill(9, 14, 26, (1 - ratio) * 110);
-        rect(picX, picY, picSize, picSize);
-      }
-
-      fill(255, 248, 232, (10 + frame.hoverGlow * 14) * lightBoost);
-      triangle(
-        picX,
-        picY,
-        picX + picSize * 0.62,
-        picY,
-        picX,
-        picY + picSize * 0.62,
-      );
-      pop();
-    } else {
-      stroke(155, 168, 192, (85 + frame.hoverGlow * 95) * lightBoost);
-      strokeWeight(1.2);
-      const cx = picX + picSize * 0.5;
-      const cy = picY + picSize * 0.5;
-      const plusLen = max(5, picSize * 0.14);
-      line(cx - plusLen, cy, cx + plusLen, cy);
-      line(cx, cy - plusLen, cx, cy + plusLen);
-    }
-
-    pop();
-  }
-}
-
-// ==========================================
-// 3-D. 작은 창문 & 바깥 밤하늘
+// 3-C. 작은 창문 & 바깥 밤하늘
 // ==========================================
 function initWindowStars() {
   windowStars = [];
@@ -564,10 +369,10 @@ function initWindowStars() {
 }
 
 function getSmallWindowRect() {
-  const w = constrain(min(width * 0.14, height * 0.21), 84, 132);
+  const w = constrain(min(width * 0.14, height * 0.21), 76, 128);
   const h = w * 1.18;
-  const x = 34;
-  const y = constrain(height * 0.27, 135, max(145, height - h - 155));
+  const x = 28;
+  const y = constrain(height * 0.25, 110, max(120, height - h - 150));
   return { x, y, w, h };
 }
 
@@ -599,7 +404,6 @@ function drawSmallNightWindow(ratio) {
   ctx.shadowOffsetX = 0;
   ctx.shadowOffsetY = 6;
 
-  // 아치형 나무 창틀 외곽
   const frameCol = lerpColor(
     color(64, 58, 55, 232),
     color(172, 146, 114, 248),
@@ -618,7 +422,6 @@ function drawSmallNightWindow(ratio) {
   const ih = win.h - pad * 2;
   const rTop = iw * 0.44;
 
-  // 바깥 밤하늘 그라데이션
   const skyGrad = ctx.createLinearGradient(ix, iy, ix, iy + ih);
   skyGrad.addColorStop(0, "rgb(10, 17, 34)");
   skyGrad.addColorStop(0.65, "rgb(18, 29, 54)");
@@ -631,7 +434,6 @@ function drawSmallNightWindow(ratio) {
   ctx.fillStyle = skyGrad;
   ctx.fillRect(ix, iy, iw, ih);
 
-  // 창밖 둥근 달과 달빛
   const moonX = ix + iw * 0.68;
   const moonY = iy + ih * 0.28;
   const moonR = max(7, iw * 0.11);
@@ -654,7 +456,6 @@ function drawSmallNightWindow(ratio) {
   fill(242, 246, 255, 225);
   circle(moonX, moonY, moonR * 2);
 
-  // 창밖 반짝이는 별들
   for (const st of windowStars) {
     const tw = 0.45 + 0.55 * sin(frameCount * st.speed + st.phase);
     const sx = ix + st.nx * iw;
@@ -663,7 +464,6 @@ function drawSmallNightWindow(ratio) {
     circle(sx, sy, st.r);
   }
 
-  // 친구 접속 시 창밖 별똥별
   if (shootingStar) {
     shootingStar.x += shootingStar.vx;
     shootingStar.y += shootingStar.vy;
@@ -681,20 +481,17 @@ function drawSmallNightWindow(ratio) {
     }
   }
 
-  // 창살 십자 프레임
   stroke(frameCol);
   strokeWeight(max(2.5, win.w * 0.032));
   line(ix + iw * 0.5, iy, ix + iw * 0.5, iy + ih);
   line(ix, iy + ih * 0.54, ix + iw, iy + ih * 0.54);
 
-  // 유리 위 은은한 빛 반사
   noStroke();
   fill(255, 248, 232, lerp(8, 22, ratio));
   triangle(ix, iy, ix + iw * 0.65, iy, ix, iy + ih * 0.55);
 
   ctx.restore();
 
-  // 창문 아래 얇은 창턱
   fill(frameCol);
   noStroke();
   rect(win.x - 4, win.y + win.h - 2, win.w + 8, 7, 3);
@@ -702,7 +499,58 @@ function drawSmallNightWindow(ratio) {
   pop();
 }
 
-// 기존 상단 상시 바는 숨기고, 편지 봉투 클릭 시에만 [안부 남기기/저장하기/재생하기] 표시
+function formatArchiveLabel(item, indexFromLatest) {
+  const count = Array.isArray(item.frames) ? item.frames.length : 0;
+  const sec = max(1, round(count / 30));
+  let timeStr = "";
+  if (item.createdAt) {
+    const d = new Date(item.createdAt);
+    if (!Number.isNaN(d.getTime())) {
+      const hh = String(d.getHours()).padStart(2, "0");
+      const mm = String(d.getMinutes()).padStart(2, "0");
+      timeStr = `${hh}:${mm} · `;
+    }
+  }
+  return `#${indexFromLatest + 1} ${timeStr}${sec}초`;
+}
+
+function bindFastTap(btn, handler) {
+  let handledByTouch = false;
+  btn.addEventListener(
+    "touchstart",
+    (e) => {
+      e.stopPropagation();
+    },
+    { passive: true },
+  );
+  btn.addEventListener(
+    "touchend",
+    (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      handledByTouch = true;
+      handler();
+      setTimeout(() => {
+        handledByTouch = false;
+      }, 350);
+    },
+    { passive: false },
+  );
+  btn.addEventListener("pointerdown", (e) => {
+    e.stopPropagation();
+  });
+  btn.addEventListener("mousedown", (e) => {
+    e.stopPropagation();
+  });
+  btn.addEventListener("click", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (handledByTouch) return;
+    handler();
+  });
+}
+
+// 편지 봉투 클릭 시 [안부 남기기 / 우체통에 넣기], 우체통 로고 클릭 시 [아카이빙 기록 목록] 표시
 function syncEnvelopeAndStatusUi() {
   const hiddenTopLabels = [
     "혼자",
@@ -718,7 +566,9 @@ function syncEnvelopeAndStatusUi() {
     if (
       el.id === "canvas-container" ||
       el.id === "envelope-nod-popover" ||
-      el.closest("#envelope-nod-popover")
+      el.id === "mailbox-archive-popover" ||
+      el.closest("#envelope-nod-popover") ||
+      el.closest("#mailbox-archive-popover")
     ) {
       return;
     }
@@ -755,24 +605,31 @@ function syncEnvelopeAndStatusUi() {
     }
   });
 
-  let bar = document.getElementById("envelope-nod-popover");
-  if (!bar) {
-    bar = document.createElement("div");
-    bar.id = "envelope-nod-popover";
-    bar.style.position = "fixed";
-    bar.style.top = "22px";
-    bar.style.left = "50%";
-    bar.style.transform = "translate(-50%, 0px)";
-    bar.style.zIndex = "9999";
-    bar.style.display = "none";
-    bar.style.alignItems = "center";
-    bar.style.gap = "8px";
-    bar.style.padding = "6px 10px";
-    bar.style.borderRadius = "999px";
-    bar.style.background = "rgba(16, 22, 36, 0.86)";
-    bar.style.backdropFilter = "blur(10px)";
-    bar.style.border = "1px solid rgba(255, 232, 204, 0.24)";
-    bar.style.boxShadow = "0 8px 24px rgba(0, 0, 0, 0.35)";
+  // 1) 편지 봉투 전용 액션 바 (안부 남기기 / 우체통에 넣기)
+  let actionBar = document.getElementById("envelope-nod-popover");
+  if (!actionBar) {
+    actionBar = document.createElement("div");
+    actionBar.id = "envelope-nod-popover";
+    actionBar.style.position = "fixed";
+    actionBar.style.top = "20px";
+    actionBar.style.left = "50%";
+    actionBar.style.transform = "translate(-50%, 0px)";
+    actionBar.style.zIndex = "10000";
+    actionBar.style.display = "none";
+    actionBar.style.alignItems = "center";
+    actionBar.style.gap = "8px";
+    actionBar.style.padding = "7px 11px";
+    actionBar.style.borderRadius = "999px";
+    actionBar.style.background = "rgba(16, 22, 36, 0.9)";
+    actionBar.style.backdropFilter = "blur(10px)";
+    actionBar.style.border = "1px solid rgba(255, 232, 204, 0.26)";
+    actionBar.style.boxShadow = "0 8px 24px rgba(0, 0, 0, 0.36)";
+    actionBar.style.touchAction = "manipulation";
+
+    const stopBubble = (e) => e.stopPropagation();
+    actionBar.addEventListener("pointerdown", stopBubble);
+    actionBar.addEventListener("touchstart", stopBubble, { passive: true });
+    actionBar.addEventListener("mousedown", stopBubble);
 
     const makeBtn = (id, label, onClick) => {
       const btn = document.createElement("button");
@@ -781,68 +638,148 @@ function syncEnvelopeAndStatusUi() {
       btn.innerText = label;
       btn.style.cursor = "pointer";
       btn.style.border = "1px solid rgba(255, 236, 214, 0.24)";
-      btn.style.background = "rgba(255, 244, 232, 0.1)";
+      btn.style.background = "rgba(255, 244, 232, 0.12)";
       btn.style.color = "#fff5ea";
       btn.style.borderRadius = "999px";
-      btn.style.padding = "6px 13px";
+      btn.style.padding = "7px 14px";
       btn.style.fontSize = "12px";
       btn.style.fontWeight = "500";
       btn.style.letterSpacing = "-0.01em";
       btn.style.lineHeight = "1";
-      btn.addEventListener("pointerdown", (e) => {
-        e.stopPropagation();
-      });
-      btn.addEventListener("mousedown", (e) => {
-        e.stopPropagation();
-      });
-      btn.addEventListener("click", (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        onClick();
-      });
+      btn.style.whiteSpace = "nowrap";
+      btn.style.touchAction = "manipulation";
+      bindFastTap(btn, onClick);
       return btn;
     };
 
-    const recBtn = makeBtn("btn-record", "안부 남기기", () => {
-      startRecordingNod();
-    });
-    const saveBtn = makeBtn("btn-save-nod", "저장하기", () => {
-      saveRecordedNod();
-    });
-    const replayBtn = makeBtn("btn-replay", "재생하기", () => {
-      playSavedNod();
-    });
-
-    bar.appendChild(recBtn);
-    bar.appendChild(saveBtn);
-    bar.appendChild(replayBtn);
-    document.body.appendChild(bar);
+    actionBar.appendChild(
+      makeBtn("btn-record", "안부 남기기", () => startRecordingNod()),
+    );
+    actionBar.appendChild(
+      makeBtn("btn-save-nod", "우체통에 넣기", () => saveRecordedNod()),
+    );
+    document.body.appendChild(actionBar);
   }
 
-  const shouldShow = Boolean(envelopeMenuOpen || isRecordingNod);
-  bar.style.display = shouldShow ? "flex" : "none";
-  bar.style.opacity = shouldShow ? "1" : "0";
-  bar.style.pointerEvents = shouldShow ? "auto" : "none";
+  const showActionBar = Boolean(envelopeMenuOpen || isRecordingNod);
+  actionBar.style.display = showActionBar ? "flex" : "none";
+  actionBar.style.opacity = showActionBar ? "1" : "0";
+  actionBar.style.pointerEvents = showActionBar ? "auto" : "none";
 
   const recEl = document.getElementById("btn-record");
   const saveEl = document.getElementById("btn-save-nod");
-  const replayEl = document.getElementById("btn-replay");
-
   if (recEl) {
     recEl.innerText = isRecordingNod ? "녹화 중" : "안부 남기기";
     recEl.style.background = isRecordingNod
-      ? "rgba(255, 184, 152, 0.36)"
-      : "rgba(255, 244, 232, 0.1)";
+      ? "rgba(255, 184, 152, 0.38)"
+      : "rgba(255, 244, 232, 0.12)";
   }
   if (saveEl) {
-    saveEl.style.opacity = isRecordingNod ? "1" : "0.55";
-    saveEl.style.background = isRecordingNod
+    const canSave = isRecordingNod || draftClip.length > 0;
+    saveEl.style.opacity = canSave ? "1" : "0.6";
+    saveEl.style.background = canSave
       ? "rgba(255, 222, 168, 0.26)"
-      : "rgba(255, 244, 232, 0.1)";
+      : "rgba(255, 244, 232, 0.12)";
   }
-  if (replayEl) {
-    const hasClip = recordedClip.length > 0 || loadSavedNodClip().length > 0;
-    replayEl.style.opacity = hasClip ? "1" : "0.55";
+
+  // 2) 우체통 로고 전용 아카이빙 보관함 패널
+  let mailboxPanel = document.getElementById("mailbox-archive-popover");
+  if (!mailboxPanel) {
+    mailboxPanel = document.createElement("div");
+    mailboxPanel.id = "mailbox-archive-popover";
+    mailboxPanel.style.position = "fixed";
+    mailboxPanel.style.top = showActionBar ? "64px" : "20px";
+    mailboxPanel.style.left = "50%";
+    mailboxPanel.style.transform = "translate(-50%, 0px)";
+    mailboxPanel.style.zIndex = "10001";
+    mailboxPanel.style.display = "none";
+    mailboxPanel.style.flexDirection = "column";
+    mailboxPanel.style.gap = "6px";
+    mailboxPanel.style.minWidth = "186px";
+    mailboxPanel.style.maxWidth = "calc(100vw - 36px)";
+    mailboxPanel.style.padding = "9px 11px";
+    mailboxPanel.style.borderRadius = "16px";
+    mailboxPanel.style.background = "rgba(16, 22, 36, 0.92)";
+    mailboxPanel.style.backdropFilter = "blur(10px)";
+    mailboxPanel.style.border = "1px solid rgba(255, 232, 204, 0.26)";
+    mailboxPanel.style.boxShadow = "0 10px 28px rgba(0, 0, 0, 0.4)";
+    mailboxPanel.style.touchAction = "manipulation";
+
+    const stopBubble = (e) => e.stopPropagation();
+    mailboxPanel.addEventListener("pointerdown", stopBubble);
+    mailboxPanel.addEventListener("touchstart", stopBubble, { passive: true });
+    mailboxPanel.addEventListener("mousedown", stopBubble);
+
+    const listEl = document.createElement("div");
+    listEl.id = "mailbox-archive-list";
+    listEl.style.display = "flex";
+    listEl.style.flexDirection = "column";
+    listEl.style.gap = "5px";
+    listEl.style.maxHeight = "156px";
+    listEl.style.overflowY = "auto";
+    mailboxPanel.appendChild(listEl);
+    document.body.appendChild(mailboxPanel);
+  }
+
+  mailboxPanel.style.top = showActionBar ? "64px" : "20px";
+  mailboxPanel.style.display = mailboxDrawerOpen ? "flex" : "none";
+  mailboxPanel.style.opacity = mailboxDrawerOpen ? "1" : "0";
+  mailboxPanel.style.pointerEvents = mailboxDrawerOpen ? "auto" : "none";
+
+  const listEl = document.getElementById("mailbox-archive-list");
+  if (listEl) {
+    listEl.innerHTML = "";
+    if (!nodArchive || nodArchive.length === 0) {
+      const emptyMsg = document.createElement("div");
+      emptyMsg.innerText = "우체통이 아직 비어 있어요";
+      emptyMsg.style.fontSize = "11px";
+      emptyMsg.style.color = "rgba(235, 224, 208, 0.65)";
+      emptyMsg.style.textAlign = "center";
+      emptyMsg.style.padding = "4px 6px";
+      listEl.appendChild(emptyMsg);
+    } else {
+      nodArchive.forEach((entry, idx) => {
+        const row = document.createElement("div");
+        row.style.display = "flex";
+        row.style.alignItems = "center";
+        row.style.justifyContent = "space-between";
+        row.style.gap = "6px";
+        row.style.padding = "5px 8px";
+        row.style.borderRadius = "11px";
+        row.style.background = "rgba(255, 246, 236, 0.07)";
+        row.style.border = "1px solid rgba(255, 236, 214, 0.14)";
+
+        const playBtn = document.createElement("button");
+        playBtn.type = "button";
+        playBtn.innerText = `▶ ${formatArchiveLabel(entry, idx)}`;
+        playBtn.style.flex = "1";
+        playBtn.style.textAlign = "left";
+        playBtn.style.cursor = "pointer";
+        playBtn.style.border = "none";
+        playBtn.style.background = "transparent";
+        playBtn.style.color = "#fff5ea";
+        playBtn.style.fontSize = "11.5px";
+        playBtn.style.padding = "2px 4px";
+        playBtn.style.touchAction = "manipulation";
+        bindFastTap(playBtn, () => playArchivedNodById(entry.id));
+
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.innerText = "✕";
+        delBtn.style.cursor = "pointer";
+        delBtn.style.border = "none";
+        delBtn.style.background = "transparent";
+        delBtn.style.color = "rgba(255, 198, 184, 0.75)";
+        delBtn.style.fontSize = "11px";
+        delBtn.style.padding = "2px 5px";
+        delBtn.style.touchAction = "manipulation";
+        bindFastTap(delBtn, () => deleteArchivedNodById(entry.id));
+
+        row.appendChild(playBtn);
+        row.appendChild(delBtn);
+        listEl.appendChild(row);
+      });
+    }
   }
 }
 
@@ -853,6 +790,22 @@ function toggleEnvelopeMenu() {
     return;
   }
   envelopeMenuOpen = !envelopeMenuOpen;
+  if (envelopeMenuOpen) {
+    mailboxDrawerOpen = false;
+  }
+  syncEnvelopeAndStatusUi();
+}
+
+function toggleMailboxDrawer() {
+  mailboxDrawerOpen = !mailboxDrawerOpen;
+  if (mailboxDrawerOpen) {
+    if (!isRecordingNod) {
+      envelopeMenuOpen = false;
+    }
+    if (hasUnreadNod) {
+      setUnreadNodState(false);
+    }
+  }
   syncEnvelopeAndStatusUi();
 }
 
@@ -902,8 +855,9 @@ function setup() {
   healingAudio = new HealingAmbientAudio();
   wallpaperTile = buildPastelFabricTile();
   initWindowStars();
-  initWallFramePicker();
-  loadWallFramesFromStorage();
+
+  nodArchive = loadNodArchiveFromStorage();
+  hasUnreadNod = loadUnreadNodState();
 
   syncEnvelopeAndStatusUi();
   setTimeout(syncEnvelopeAndStatusUi, 180);
@@ -916,9 +870,6 @@ function setup() {
   friendHand.y = height * 0.48;
   friendHand.targetX = friendHand.x;
   friendHand.targetY = friendHand.y;
-
-  recordedClip = loadSavedNodClip();
-  hasUnreadNod = loadUnreadNodState();
 
   shadowLayer = createGraphics(windowWidth, windowHeight);
   shadowLayer.pixelDensity(pixelDensity());
@@ -991,7 +942,7 @@ function completeLampOff() {
   }
 }
 
-async function turnLampOn(options = { broadcast: true }) {
+async function turnLampOn(options = { broadcast: true, enableCamera: true }) {
   lampOn = true;
   fadingTrail = false;
   savedTrail = [];
@@ -1001,8 +952,10 @@ async function turnLampOn(options = { broadcast: true }) {
   if (healingAudio) {
     healingAudio.fadeIn(1.6);
   }
-  await syncCameraWithLamp(true);
-  if (options && options.broadcast) {
+  if (options && options.enableCamera !== false) {
+    await syncCameraWithLamp(true);
+  }
+  if (options && options.broadcast !== false) {
     broadcastLampLit();
   }
 }
@@ -1154,7 +1107,9 @@ async function processVideoFrame() {
 function triggerPeerEntryReplayIfNeeded() {
   if (!autoReplayedForPeer) {
     autoReplayedForPeer = true;
-    playSavedNod();
+    if (nodArchive.length > 0) {
+      playArchivedNodById(nodArchive[0].id);
+    }
   }
 }
 
@@ -1176,6 +1131,16 @@ function estimateHandTilt(hand) {
   return atan2(dy, dx) + HALF_PI;
 }
 
+function pruneExpiredTrail(trailArr, now = millis()) {
+  if (!Array.isArray(trailArr)) return;
+  while (
+    trailArr.length > 0 &&
+    now - (trailArr[0].createdAt ?? now) >= TRAIL_LIFETIME_MS
+  ) {
+    trailArr.shift();
+  }
+}
+
 function applyRemoteEffect(effectType, ex, ey, count = 6, ratio = 1) {
   if (effectType === "sand") {
     spawnSandCluster(ex, ey, count, ratio);
@@ -1191,8 +1156,9 @@ function applyRemoteEffect(effectType, ex, ey, count = 6, ratio = 1) {
       x: ex,
       y: ey,
       spread: random(3, 11),
+      createdAt: millis(),
     });
-    if (friendTrail.length > 95) friendTrail.shift();
+    if (friendTrail.length > 140) friendTrail.shift();
   }
 }
 
@@ -1315,11 +1281,18 @@ function initRealtimeRoom() {
     .on("broadcast", { event: "nod_saved" }, ({ payload }) => {
       if (!payload || payload.sender === clientId) return;
       if (Array.isArray(payload.clip) && payload.clip.length > 0) {
-        recordedClip = payload.clip;
-        saveNodClipToStorage(recordedClip);
+        const incoming = {
+          id:
+            payload.entryId ||
+            `nod_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          createdAt: payload.createdAt || Date.now(),
+          frames: payload.clip.slice(0, MAX_RECORD_FRAMES),
+        };
+        addEntryToNodArchive(incoming);
         setUnreadNodState(true);
         autoReplayedForPeer = false;
-        setWhisper("new nod arrived");
+        syncEnvelopeAndStatusUi();
+        setWhisper("new nod in mailbox");
       }
     })
     .subscribe((status) => {
@@ -1391,36 +1364,57 @@ function broadcastLampLit() {
   });
 }
 
-function broadcastNodSaved(clip) {
-  if (!realtimeChannel) return;
+function broadcastNodSaved(entry) {
+  if (!realtimeChannel || !entry || !Array.isArray(entry.frames)) return;
   realtimeChannel.send({
     type: "broadcast",
     event: "nod_saved",
     payload: {
       sender: clientId,
-      clip: clip.slice(0, MAX_RECORD_FRAMES),
+      entryId: entry.id,
+      createdAt: entry.createdAt,
+      clip: entry.frames.slice(0, MAX_RECORD_FRAMES),
     },
   });
 }
 
 // ==========================================
-// 6. 안부 녹화·저장·재생 함수
+// 6. 안부 녹화·우체통 아카이빙·재생 함수
 // ==========================================
-function loadSavedNodClip() {
+function loadNodArchiveFromStorage() {
   try {
-    const raw = localStorage.getItem(NOD_STORAGE_KEY);
+    const raw = localStorage.getItem(NOD_ARCHIVE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((item) => item && Array.isArray(item.frames));
   } catch (e) {
     return [];
   }
 }
 
-function saveNodClipToStorage(clip) {
+function saveNodArchiveToStorage(list) {
   try {
-    localStorage.setItem(NOD_STORAGE_KEY, JSON.stringify(clip));
+    localStorage.setItem(
+      NOD_ARCHIVE_KEY,
+      JSON.stringify(list.slice(0, MAX_ARCHIVE_ITEMS)),
+    );
   } catch (e) {}
+}
+
+function addEntryToNodArchive(entry) {
+  if (!entry || !Array.isArray(entry.frames) || entry.frames.length === 0) {
+    return;
+  }
+  const filtered = nodArchive.filter((item) => item.id !== entry.id);
+  nodArchive = [entry, ...filtered].slice(0, MAX_ARCHIVE_ITEMS);
+  saveNodArchiveToStorage(nodArchive);
+}
+
+function deleteArchivedNodById(entryId) {
+  nodArchive = nodArchive.filter((item) => item.id !== entryId);
+  saveNodArchiveToStorage(nodArchive);
+  syncEnvelopeAndStatusUi();
 }
 
 function loadUnreadNodState() {
@@ -1450,31 +1444,41 @@ function recordNodEffect(effectType, x, y, count = 4) {
 
 // [안부 남기기] 버튼: 녹화 시작 (버튼 바는 계속 유지)
 function startRecordingNod() {
-  if (!lampOn) {
-    turnLampOn({ broadcast: true });
-  }
   envelopeMenuOpen = true;
+  mailboxDrawerOpen = false;
   isRecordingNod = true;
   isReplayingNod = false;
   draftClip = [];
   pendingNodEffects = [];
+  lampOn = true;
+  isLampFadingOut = false;
+  lampLightRatio = 1;
+  resetLampSessionTimer();
+  if (healingAudio && !healingAudio.active) {
+    healingAudio.fadeIn(1.2);
+  }
   syncEnvelopeAndStatusUi();
   setWhisper("recording...");
 }
 
-// [저장하기] 버튼: 현재 녹화된 클립 저장 & 편지 위 빨간 점 알림 표시
+// [우체통에 넣기] 버튼: 기존 기록을 지우지 않고 우체통 아카이브에 누적 저장
 function saveRecordedNod() {
   if (draftClip.length > 0) {
-    recordedClip = draftClip.slice();
-    saveNodClipToStorage(recordedClip);
+    const newEntry = {
+      id: `nod_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      createdAt: Date.now(),
+      frames: draftClip.slice(),
+    };
+    addEntryToNodArchive(newEntry);
+    draftClip = [];
     setUnreadNodState(true);
-    broadcastNodSaved(recordedClip);
-    setWhisper("saved");
+    broadcastNodSaved(newEntry);
+    setWhisper("archived in mailbox");
   } else {
     setWhisper("nothing to save");
   }
   isRecordingNod = false;
-  envelopeMenuOpen = true;
+  envelopeMenuOpen = false;
   syncEnvelopeAndStatusUi();
 }
 
@@ -1521,20 +1525,26 @@ function captureNodFrame(hand, didWave) {
   }
 }
 
-// [재생하기] 버튼: 저장된 안부 재생 & 빨간 점 해제
-function playSavedNod() {
-  const clip = recordedClip.length > 0 ? recordedClip : loadSavedNodClip();
-  if (!clip || clip.length === 0) {
+// 우체통 목록에서 선택한 영상기록 재생
+function playArchivedNodById(entryId) {
+  const found = nodArchive.find((item) => item.id === entryId);
+  if (!found || !Array.isArray(found.frames) || found.frames.length === 0) {
     setWhisper("no saved nod");
     return;
   }
   if (!lampOn) {
-    turnLampOn({ broadcast: true });
+    lampOn = true;
+    isLampFadingOut = false;
+    lampLightRatio = 1;
+    resetLampSessionTimer();
+    if (healingAudio && !healingAudio.active) {
+      healingAudio.fadeIn(1.2);
+    }
   }
-  recordedClip = clip;
+  activeReplayClip = found.frames.slice();
   isRecordingNod = false;
   isReplayingNod = true;
-  envelopeMenuOpen = true;
+  mailboxDrawerOpen = false;
   setUnreadNodState(false);
   replayIndex = 0;
   lastReplayFrameTime = millis();
@@ -1563,11 +1573,11 @@ function triggerReplayFrameEffects(frame, px, py, ratio) {
 function updateReplayNod(ratio) {
   if (!isReplayingNod) return;
   const playRatio = max(0.8, ratio);
-  if (!recordedClip || recordedClip.length === 0) {
+  if (!activeReplayClip || activeReplayClip.length === 0) {
     isReplayingNod = false;
     return;
   }
-  const frame = recordedClip[replayIndex];
+  const frame = activeReplayClip[replayIndex];
   const px = frame.nx * width;
   const py = frame.ny * height;
   const clipScale = frame.scale || 1.45;
@@ -1588,8 +1598,9 @@ function updateReplayNod(ratio) {
       x: tx,
       y: ty,
       spread: random(4, 14),
+      createdAt: millis(),
     });
-    if (savedTrail.length > 70) savedTrail.shift();
+    if (savedTrail.length > 140) savedTrail.shift();
   }
   drawSandTrail(savedTrail, 195 * playRatio);
 
@@ -1597,7 +1608,7 @@ function updateReplayNod(ratio) {
     lastReplayFrameTime = millis();
     triggerReplayFrameEffects(frame, px, py, playRatio);
     replayIndex++;
-    if (replayIndex >= recordedClip.length) {
+    if (replayIndex >= activeReplayClip.length) {
       isReplayingNod = false;
       setWhisper("nod ended");
     }
@@ -1833,10 +1844,10 @@ function draw() {
   drawAmbientSky(ratio);
   drawMoonlightGlow(ratio);
   drawSmallNightWindow(ratio);
-  drawWallFrames(ratio);
   drawCornerLamp(ratio * flickerFactor);
   drawTopRightStarGraphic();
   drawTopRightEnvelopeButton();
+  drawTopRightMailboxLogo();
 
   let hand = getSmoothHandData();
 
@@ -1871,6 +1882,10 @@ function draw() {
     }
   }
 
+  const nowMs = millis();
+  pruneExpiredTrail(savedTrail, nowMs);
+  pruneExpiredTrail(friendTrail, nowMs);
+
   if (lampOn && hand && isIndexPointing(hand)) {
     let trailPos = getPointingTrailPos(hand);
     if (frameCount % 2 === 0) {
@@ -1878,18 +1893,19 @@ function draw() {
         x: trailPos.x,
         y: trailPos.y,
         spread: random(3, 11),
+        createdAt: nowMs,
       });
-      if (savedTrail.length > 95) savedTrail.shift();
+      if (savedTrail.length > 140) savedTrail.shift();
       broadcastEffect("trail", trailPos.x, trailPos.y, 1, 70);
     }
   }
 
   if (lampOn && savedTrail.length > 0) {
-    drawSandTrail(savedTrail, 210 * max(0.2, ratio));
+    drawSandTrail(savedTrail, 210 * max(0.2, ratio), nowMs);
   } else if (!lampOn && fadingTrail) {
     trailAlpha -= 2.0;
-    drawSandTrail(savedTrail, max(0, trailAlpha));
-    if (trailAlpha <= 0) {
+    drawSandTrail(savedTrail, max(0, trailAlpha), nowMs);
+    if (trailAlpha <= 0 || savedTrail.length === 0) {
       fadingTrail = false;
       savedTrail = [];
       setWhisper("faded");
@@ -1897,8 +1913,7 @@ function draw() {
   }
 
   if (lampOn && friendTrail.length > 0) {
-    drawSandTrail(friendTrail, 195 * max(0.2, ratio));
-    if (frameCount % 3 === 0) friendTrail.shift();
+    drawSandTrail(friendTrail, 195 * max(0.2, ratio), nowMs);
   } else if (!lampOn && friendTrail.length > 0) {
     friendTrail = [];
   }
@@ -1948,6 +1963,23 @@ function getPointingTrailPos(hand) {
   return createVector(mouseX, mouseY);
 }
 
+function getPointerActivePos() {
+  if (mouseX > 0 && mouseY > 0 && (mouseIsPressed || touches.length > 0)) {
+    return createVector(mouseX, mouseY);
+  }
+  if (touches && touches.length > 0) {
+    return createVector(touches[0].x, touches[0].y);
+  }
+  if (
+    mouseX > 0 &&
+    mouseY > 0 &&
+    (!cameraEnabled || manualPointingActive || isRecordingNod)
+  ) {
+    return createVector(mouseX, mouseY);
+  }
+  return null;
+}
+
 function getSmoothHandData() {
   if (
     lampOn &&
@@ -1972,20 +2004,12 @@ function getSmoothHandData() {
   }
 
   smoothLandmarks = null;
-  if (
-    lampOn &&
-    mouseX > 0 &&
-    mouseY > 0 &&
-    (mouseIsPressed ||
-      touches.length > 0 ||
-      !cameraEnabled ||
-      manualPointingActive ||
-      isRecordingNod)
-  ) {
-    let vx = mouseX - (prevCenter ? prevCenter.x : mouseX);
-    let vy = mouseY - (prevCenter ? prevCenter.y : mouseY);
+  const ptr = getPointerActivePos();
+  if (lampOn && ptr) {
+    let vx = ptr.x - (prevCenter ? prevCenter.x : ptr.x);
+    let vy = ptr.y - (prevCenter ? prevCenter.y : ptr.y);
     let tilt = constrain(vx * 0.012 + vy * 0.004, -0.35, 0.35);
-    let pts = buildFallbackHand(mouseX, mouseY, tilt, manualFistHeld, 1.45);
+    let pts = buildFallbackHand(ptr.x, ptr.y, tilt, manualFistHeld, 1.45);
     let center = p5.Vector.lerp(pts[0], pts[9], 0.52);
     return { points: pts, center: center, isWebcam: false };
   }
@@ -2451,7 +2475,7 @@ function runGestures(hand, ratio) {
 }
 
 // ==========================================
-// 8. 파스텔 패브릭 벽지·전등·우측 상단 별 & 편지 봉투 그래픽
+// 8. 파스텔 패브릭 벽지·전등·우측 상단 별 / 편지 봉투 / 우체통 로고
 // ==========================================
 function getCornerLampCenter() {
   return { x: 68, y: height - 68, r: 22 };
@@ -2463,6 +2487,10 @@ function getTopRightStarCenter() {
 
 function getTopRightEnvelopeCenter() {
   return { x: width - 56, y: 108, r: 24 };
+}
+
+function getTopRightMailboxCenter() {
+  return { x: width - 56, y: 164, r: 25 };
 }
 
 function drawCuteStarShape(outerR, innerR, points = 5) {
@@ -2511,7 +2539,7 @@ function drawTopRightStarGraphic() {
   pop();
 }
 
-// 오른쪽 상단 별 아래 편지 봉투 그래픽 버튼 (저장된 새 안부가 있을 때 빨간 점 표시)
+// 오른쪽 상단 별 아래 편지 봉투(안부 남기기·우체통 넣기) 버튼
 function drawTopRightEnvelopeButton() {
   const env = getTopRightEnvelopeCenter();
   const isHover = dist(mouseX, mouseY, env.x, env.y) <= env.r + 8;
@@ -2524,29 +2552,20 @@ function drawTopRightEnvelopeButton() {
   const wobble = isRecordingNod ? sin(frameCount * 0.35) * 0.08 : 0;
   const pulse = isRecordingNod
     ? 1 + 0.06 * sin(frameCount * 0.22)
-    : hasUnreadNod
-      ? 1 + 0.04 * sin(frameCount * 0.12)
-      : 1 + envelopeHoverGlow * 0.06;
+    : 1 + envelopeHoverGlow * 0.06;
 
   push();
   translate(env.x, env.y);
   rotate(wobble);
   scale(pulse);
 
-  if (
-    isRecordingNod ||
-    envelopeMenuOpen ||
-    envelopeHoverGlow > 0.02 ||
-    hasUnreadNod
-  ) {
+  if (isRecordingNod || envelopeMenuOpen || envelopeHoverGlow > 0.02) {
     const ctx = drawingContext;
     const a = isRecordingNod
       ? 0.28
-      : hasUnreadNod
-        ? 0.22 + 0.06 * sin(frameCount * 0.12)
-        : envelopeMenuOpen
-          ? 0.2
-          : 0.14 * envelopeHoverGlow;
+      : envelopeMenuOpen
+        ? 0.2
+        : 0.14 * envelopeHoverGlow;
     const g = ctx.createRadialGradient(0, 0, 2, 0, 0, 30);
     g.addColorStop(0, `rgba(255, 214, 178, ${a})`);
     g.addColorStop(1, "rgba(255, 214, 178, 0)");
@@ -2563,7 +2582,7 @@ function drawTopRightEnvelopeButton() {
   if (isRecordingNod) {
     fill(248, 206, 188, 235);
     stroke(255, 238, 226, 250);
-  } else if (lampOn || envelopeMenuOpen || hasUnreadNod) {
+  } else if (lampOn || envelopeMenuOpen) {
     fill(238, 224, 212, 195 + envelopeHoverGlow * 45);
     stroke(255, 244, 232, 225);
   } else {
@@ -2577,11 +2596,101 @@ function drawTopRightEnvelopeButton() {
   line(-w * 0.45, -h * 0.42, 0, h * 0.06);
   line(w * 0.45, -h * 0.42, 0, h * 0.06);
 
-  if (hasUnreadNod && !isRecordingNod) {
-    const dotPulse = 1 + 0.16 * sin(frameCount * 0.14);
-    const dx = w * 0.44;
-    const dy = -h * 0.46;
+  if (isRecordingNod) {
+    noStroke();
+    fill(255, 168, 142, 235);
+    circle(w * 0.42, -h * 0.45, 6.5);
+  }
+
+  pop();
+}
+
+// 편지 봉투 아래 뽀짝한 우체통 로고 (아카이빙 보관함 열기 · 새 기록 빨간 점 표시)
+function drawTopRightMailboxLogo() {
+  const box = getTopRightMailboxCenter();
+  const isHover = dist(mouseX, mouseY, box.x, box.y) <= box.r + 8;
+  mailboxHoverGlow = lerp(
+    mailboxHoverGlow,
+    isHover || mailboxDrawerOpen ? 1 : 0,
+    0.16,
+  );
+
+  const tilt = isHover || mailboxDrawerOpen ? sin(frameCount * 0.14) * 0.06 : 0;
+  const pulse = hasUnreadNod
+    ? 1 + 0.045 * sin(frameCount * 0.12)
+    : 1 + mailboxHoverGlow * 0.07;
+
+  push();
+  translate(box.x, box.y);
+  rotate(tilt);
+  scale(pulse);
+
+  if (mailboxDrawerOpen || mailboxHoverGlow > 0.02 || hasUnreadNod) {
     const ctx = drawingContext;
+    const a = hasUnreadNod
+      ? 0.24 + 0.06 * sin(frameCount * 0.12)
+      : mailboxDrawerOpen
+        ? 0.22
+        : 0.15 * mailboxHoverGlow;
+    const g = ctx.createRadialGradient(0, 0, 2, 0, 0, 32);
+    g.addColorStop(0, `rgba(255, 218, 174, ${a})`);
+    g.addColorStop(1, "rgba(255, 218, 174, 0)");
+    ctx.save();
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(0, 0, 32, 0, TWO_PI);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  const isLit = lampOn || mailboxDrawerOpen || hasUnreadNod;
+  const bodyFill = isLit
+    ? color(242, 216, 198, 212 + mailboxHoverGlow * 35)
+    : color(112, 124, 148, 95 + mailboxHoverGlow * 70);
+  const strokeCol = isLit
+    ? color(255, 245, 235, 235)
+    : color(155, 168, 192, 125 + mailboxHoverGlow * 65);
+
+  stroke(strokeCol);
+  strokeWeight(1.6);
+  strokeCap(ROUND);
+  strokeJoin(ROUND);
+
+  // 통통한 기둥과 둥근 받침
+  line(0, 5, 0, 15.5);
+  line(-5.5, 15.5, 5.5, 15.5);
+
+  // 둥근 아치형 포스트박스 몸체
+  fill(bodyFill);
+  const ctx = drawingContext;
+  ctx.beginPath();
+  ctx.roundRect(-12.5, -10.5, 25, 16, [12.5, 12.5, 5, 5]);
+  ctx.fill();
+  ctx.stroke();
+
+  // 부드러운 하이라이트 & 귀여운 투입구 슬릿
+  noFill();
+  stroke(255, 250, 244, isLit ? 150 : 65);
+  strokeWeight(1.2);
+  arc(-4.5, -4.5, 7, 7, PI + 0.35, TWO_PI - 0.2);
+
+  stroke(strokeCol);
+  strokeWeight(1.5);
+  line(-8, -1.5, 1, -1.5);
+
+  // 동글봉글한 깃발 포인트
+  const flagWag = hasUnreadNod ? sin(frameCount * 0.22) * 1.4 : 0;
+  stroke(255, 166, 146, 235);
+  strokeWeight(1.7);
+  line(8.5, -4, 8.5, -12.5 + flagWag);
+  fill(255, 166, 146, 240);
+  noStroke();
+  circle(11.2, -11.5 + flagWag, 4.6);
+
+  if (hasUnreadNod) {
+    const dotPulse = 1 + 0.16 * sin(frameCount * 0.14);
+    const dx = 12.5;
+    const dy = -12;
     const redGlow = ctx.createRadialGradient(dx, dy, 1, dx, dy, 11 * dotPulse);
     redGlow.addColorStop(0, "rgba(255, 92, 92, 0.55)");
     redGlow.addColorStop(1, "rgba(255, 92, 92, 0)");
@@ -2595,10 +2704,6 @@ function drawTopRightEnvelopeButton() {
     noStroke();
     fill(255, 86, 86, 245);
     circle(dx, dy, 7.5 * dotPulse);
-  } else if (isRecordingNod) {
-    noStroke();
-    fill(255, 168, 142, 235);
-    circle(w * 0.42, -h * 0.45, 6.5);
   }
 
   pop();
@@ -2718,17 +2823,25 @@ function drawCornerLamp(ratio) {
   pop();
 }
 
-function drawSandTrail(trailArr, maxAlpha) {
+function drawSandTrail(trailArr, maxAlpha, nowMs = millis()) {
   if (!trailArr || trailArr.length < 2 || maxAlpha <= 0) return;
   push();
   noFill();
   for (let i = 1; i < trailArr.length; i++) {
     const prev = trailArr[i - 1];
     const curr = trailArr[i];
-    const t = i / trailArr.length;
-    const a = (maxAlpha / 255) * pow(t, 0.85) * 210;
+    const age = max(0, nowMs - (curr.createdAt ?? nowMs));
+    const remaining = max(0, 1 - age / TRAIL_LIFETIME_MS);
+    if (remaining <= 0) continue;
+
+    // 5초가 가까워질수록 마지막 1.2초 동안 스르르 옅어지며 사라짐
+    const fadeTail = constrain(remaining / 0.24, 0, 1);
+    const strokeRatio = i / trailArr.length;
+    const a = (maxAlpha / 255) * pow(fadeTail, 1.35) * 210;
+    if (a <= 0.5) continue;
+
     stroke(248, 222, 134, a);
-    strokeWeight(lerp(1.5, 5.5, t));
+    strokeWeight(lerp(1.5, 5.2, strokeRatio) * lerp(0.55, 1, fadeTail));
     line(prev.x, prev.y, curr.x, curr.y);
   }
   pop();
@@ -2804,28 +2917,27 @@ function mousePressed() {
   }
 
   const env = getTopRightEnvelopeCenter();
-  if (dist(mouseX, mouseY, env.x, env.y) <= env.r + 8) {
+  if (dist(mouseX, mouseY, env.x, env.y) <= env.r + 10) {
     toggleEnvelopeMenu();
     return;
   }
 
-  const frameRects = getWallFrameRects();
-  for (const r of frameRects) {
-    if (
-      mouseX >= r.x &&
-      mouseX <= r.x + r.size &&
-      mouseY >= r.y &&
-      mouseY <= r.y + r.size
-    ) {
-      openFramePhotoPicker(r.index);
-      return;
-    }
+  const box = getTopRightMailboxCenter();
+  if (dist(mouseX, mouseY, box.x, box.y) <= box.r + 10) {
+    toggleMailboxDrawer();
+    return;
   }
 
+  let uiChanged = false;
   if (envelopeMenuOpen && !isRecordingNod) {
     envelopeMenuOpen = false;
-    syncEnvelopeAndStatusUi();
-  } else if (isRecordingNod) {
+    uiChanged = true;
+  }
+  if (mailboxDrawerOpen) {
+    mailboxDrawerOpen = false;
+    uiChanged = true;
+  }
+  if (uiChanged || isRecordingNod) {
     syncEnvelopeAndStatusUi();
   }
 
