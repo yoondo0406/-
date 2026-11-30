@@ -72,13 +72,15 @@ let fadingTrail = false;
 let trailAlpha = 0;
 let manualPointingActive = false;
 
-// 무드보드 감성 입자 & 친구 손 상태
+// 감성 입자 & 친구 손 상태
 let dustParticles = [];
 let sandParticles = [];
+let heartEffects = [];
+let vStarEffects = [];
 let lightRays = [];
-let victoryStars = [];
-let indexTouchBursts = [];
 let prevCenter = null;
+let lastHeartSpawnTime = 0;
+let lastVStarSpawnTime = 0;
 
 // 주먹 쥐기 & 온기 전달 인터랙션 상태
 let fistCharge = 0;
@@ -88,7 +90,7 @@ let warmthBridge = 0;
 let friendWarmthGlow = 0;
 let lastWarmthHandPos = null;
 
-// 상대방 손(원격 수신 시 부드럽게 lerp, 미접속 시 은은한 부유)
+// 상대방 손(원격 수신 시 실제 포즈 및 위치 반영)
 let friendHand = {
   x: 0,
   y: 0,
@@ -109,8 +111,10 @@ let friendHand = {
   t: 0,
   hasRemote: false,
   fistCharge: 0,
+  isFistClosed: false,
   isPointing: false,
   isHalfHeart: false,
+  isVSign: false,
 };
 
 let overlapPulse = 0;
@@ -123,29 +127,20 @@ let mailboxHoverGlow = 0;
 let envelopeMenuOpen = false;
 let mailboxDrawerOpen = false;
 
-// 추가 기능 상태: 뽀짝 부엉이 & 오르골 사운드 / 합작 빛 효과(검지 터치·손목 X크로스·하트·새) / 브이 별 / 이스터 에그(스파크)
+// 뽀짝 부엉이 & 오르골 사운드 엔진
 let healingAudio = null;
-let jointLightEffects = [];
-let sparkParticles = [];
-let lastIndexTouchTime = 0;
-let lastWristCrossTime = 0;
-let lastHeartEffectTime = 0;
-let lastBirdEffectTime = 0;
-let lastVictoryStarTime = 0;
-let lastMiddleFingerTime = 0;
-let middleFingerFlickerUntil = 0;
 
 // ==========================================
 // 3. 비동기 안부 녹화·우체통 아카이빙 & 재생
 // ==========================================
 const NOD_ARCHIVE_KEY = `shadow_nod_archive_${roomId}`;
 const NOD_UNREAD_KEY = `shadow_nod_unread_${roomId}`;
-const MAX_RECORD_FRAMES = 900; // 약 30초 분량(30fps 기준)
+const MAX_RECORD_FRAMES = 900;
 const MAX_ARCHIVE_ITEMS = 24;
 
 let isRecordingNod = false;
 let isReplayingNod = false;
-let nodArchive = []; // { id, createdAt, frames }
+let nodArchive = [];
 let activeReplayClip = [];
 let draftClip = [];
 let pendingNodEffects = [];
@@ -155,7 +150,7 @@ let autoReplayedForPeer = false;
 let hasUnreadNod = false;
 
 // ==========================================
-// 3-B. 뽀짝 부엉이 & 맑은 오르골 사운드 엔진 (조명 연동)
+// 3-B. 뽀짝 부엉이 & 맑은 오르골 사운드 엔진
 // ==========================================
 class HealingAmbientAudio {
   constructor() {
@@ -239,7 +234,6 @@ class HealingAmbientAudio {
       523.25, 659.25, 783.99, 659.25, 587.33, 698.46, 880.0, 698.46, 523.25,
       659.25, 783.99, 987.77, 783.99, 659.25, 587.33, 523.25,
     ];
-    const delayMs = 680;
     this.melodyTimer = setTimeout(() => {
       if (this.active && this.ctx && this.ctx.state === "running") {
         const freq = pattern[this.melodyStep % pattern.length];
@@ -247,7 +241,7 @@ class HealingAmbientAudio {
         this.melodyStep++;
         this.scheduleNextMelodyNote();
       }
-    }, delayMs);
+    }, 680);
   }
 
   triggerCuteOwlHoot(startTime, pitchHz, duration, volume = 0.068) {
@@ -964,8 +958,7 @@ function beginGentleLampFadeOut(
   fadeMs = LAMP_FADE_OUT_MS,
   reasonWhisper = "quiet night",
 ) {
-  if (!lampOn) return;
-  if (isLampFadingOut) return;
+  if (!lampOn || isLampFadingOut) return;
   isLampFadingOut = true;
   lampFadeStartTime = millis();
   if (healingAudio) {
@@ -1073,8 +1066,8 @@ function initMediaPipeHands() {
   handsModel.setOptions({
     maxNumHands: 1,
     modelComplexity: 1,
-    minDetectionConfidence: 0.58,
-    minTrackingConfidence: 0.58,
+    minDetectionConfidence: 0.68,
+    minTrackingConfidence: 0.68,
   });
   handsModel.onResults((results) => {
     if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
@@ -1178,6 +1171,65 @@ function estimateHandTilt(hand) {
   return atan2(dy, dx) + HALF_PI;
 }
 
+function isHandFistClosed(hand) {
+  if (!hand) return false;
+  if (!hand.isWebcam) return Boolean(manualFistHeld);
+  if (!hand.points || hand.points.length < 21) return false;
+  const pts = hand.points;
+  const wrist = pts[0];
+  const palmSize = max(1, dist(wrist.x, wrist.y, pts[9].x, pts[9].y));
+  const dIndex = dist(wrist.x, wrist.y, pts[8].x, pts[8].y) / palmSize;
+  const dMiddle = dist(wrist.x, wrist.y, pts[12].x, pts[12].y) / palmSize;
+  const dRing = dist(wrist.x, wrist.y, pts[16].x, pts[16].y) / palmSize;
+  const dPinky = dist(wrist.x, wrist.y, pts[20].x, pts[20].y) / palmSize;
+  return dIndex < 1.15 && dMiddle < 1.15 && dRing < 1.15 && dPinky < 1.22;
+}
+
+function isVSignPose(hand) {
+  if (!hand || !hand.points || hand.points.length < 21 || !hand.isWebcam) {
+    return false;
+  }
+  const pts = hand.points;
+  const wrist = pts[0];
+  const palmSize = max(1, dist(wrist.x, wrist.y, pts[9].x, pts[9].y));
+  const dIndex = dist(wrist.x, wrist.y, pts[8].x, pts[8].y) / palmSize;
+  const dMiddle = dist(wrist.x, wrist.y, pts[12].x, pts[12].y) / palmSize;
+  const dRing = dist(wrist.x, wrist.y, pts[16].x, pts[16].y) / palmSize;
+  const dPinky = dist(wrist.x, wrist.y, pts[20].x, pts[20].y) / palmSize;
+  const tipSpread = dist(pts[8].x, pts[8].y, pts[12].x, pts[12].y) / palmSize;
+  return (
+    dIndex > 1.42 &&
+    dMiddle > 1.42 &&
+    dRing < 1.24 &&
+    dPinky < 1.26 &&
+    tipSpread > 0.34
+  );
+}
+
+function isHalfHeartPose(hand) {
+  if (!hand || !hand.points || hand.points.length < 21 || !hand.isWebcam) {
+    return false;
+  }
+  const pts = hand.points;
+  const wrist = pts[0];
+  const palmSize = max(1, dist(wrist.x, wrist.y, pts[9].x, pts[9].y));
+  const dIndex = dist(wrist.x, wrist.y, pts[8].x, pts[8].y) / palmSize;
+  const dMiddle = dist(wrist.x, wrist.y, pts[12].x, pts[12].y) / palmSize;
+  const dRing = dist(wrist.x, wrist.y, pts[16].x, pts[16].y) / palmSize;
+  const dPinky = dist(wrist.x, wrist.y, pts[20].x, pts[20].y) / palmSize;
+  const fingersCurvedArch =
+    dIndex >= 0.88 &&
+    dIndex <= 1.44 &&
+    dMiddle >= 0.84 &&
+    dMiddle <= 1.4 &&
+    dRing >= 0.78 &&
+    dRing <= 1.36 &&
+    dPinky >= 0.72 &&
+    dPinky <= 1.32;
+  const tipDist = dist(pts[8].x, pts[8].y, pts[12].x, pts[12].y) / palmSize;
+  return fingersCurvedArch && tipDist < 0.72;
+}
+
 function pruneExpiredTrail(trailArr, now = millis()) {
   if (!Array.isArray(trailArr)) return;
   while (
@@ -1191,17 +1243,10 @@ function pruneExpiredTrail(trailArr, now = millis()) {
 function applyRemoteEffect(effectType, ex, ey, count = 6, ratio = 1) {
   if (effectType === "sand") {
     spawnSandCluster(ex, ey, count, ratio);
-  } else if (effectType === "index_touch") {
-    spawnIndexTouchStrongLight(ex, ey, ratio);
   } else if (effectType === "heart") {
-    spawnHeartLightEffect(ex, ey, ratio);
-  } else if (effectType === "bird") {
-    spawnBirdLightEffect(ex, ey, ratio);
-  } else if (effectType === "v_star") {
-    spawnVictoryStars(ex, ey, count, ratio);
-  } else if (effectType === "spark") {
-    middleFingerFlickerUntil = millis() + 500;
-    spawnMiddleFingerSparks(ex, ey);
+    spawnHeartEffect(ex, ey, ratio, random(0.85, 1.15));
+  } else if (effectType === "vstar") {
+    spawnVStarEffect(ex, ey, ratio, random(0.9, 1.2));
   } else if (effectType === "trail") {
     friendTrail.push({
       x: ex,
@@ -1309,53 +1354,29 @@ function initRealtimeRoom() {
         friendHand.fistCharge = constrain(payload.fistCharge, 0, 1);
         friendWarmthGlow = max(friendWarmthGlow, friendHand.fistCharge * 0.75);
       }
+      friendHand.isFistClosed = Boolean(payload.isFistClosed);
       friendHand.isPointing = Boolean(payload.isPointing);
       friendHand.isHalfHeart = Boolean(payload.isHalfHeart);
+      friendHand.isVSign = Boolean(payload.isVSign);
 
       const fx = friendHand.targetX;
       const fy = friendHand.targetY;
       const efRatio = max(0.35, lampLightRatio || 1);
 
       if (payload.gesture === "wave") {
-        spawnSandCluster(fx, fy, 5, efRatio);
+        spawnSandCluster(fx, fy, 4, efRatio);
         setWhisper("friend waved");
       } else if (payload.gesture === "overlap") {
-        overlapPulse = max(overlapPulse, 0.9);
-      } else if (payload.gesture === "index_touch") {
-        spawnIndexTouchStrongLight(
-          friendHand.targetIndexX,
-          friendHand.targetIndexY,
-          efRatio,
-        );
-        setWhisper("index light");
-      } else if (payload.gesture === "wrist_cross") {
-        spawnBirdLightEffect(
-          friendHand.targetWristX,
-          friendHand.targetWristY,
-          efRatio,
-        );
-        setWhisper("feather shadow");
+        overlapPulse = max(overlapPulse, 0.85);
+        spawnHeartEffect(fx, fy - 12, efRatio, 1.05);
       } else if (payload.gesture === "fist_release") {
-        spawnSandCluster(fx, fy, 10, efRatio);
-        friendWarmthGlow = max(friendWarmthGlow, 0.85);
-        overlapPulse = max(overlapPulse, 0.65);
+        spawnSandCluster(fx, fy, 8, efRatio);
+        friendWarmthGlow = max(friendWarmthGlow, 0.8);
         setWhisper("friend opened palm");
       } else if (payload.gesture === "warmth_share") {
-        friendWarmthGlow = 1.0;
-        spawnSandCluster(fx, fy, 6, efRatio);
+        friendWarmthGlow = 0.9;
+        spawnSandCluster(fx, fy, 5, efRatio);
         setWhisper("warmth shared");
-      } else if (payload.gesture === "joint_heart") {
-        spawnHeartLightEffect(fx, fy, efRatio);
-        setWhisper("heart shadow");
-      } else if (payload.gesture === "joint_bird") {
-        spawnBirdLightEffect(fx, fy, efRatio);
-        setWhisper("wing shadow");
-      } else if (payload.gesture === "victory_stars") {
-        spawnVictoryStars(fx, fy, 9, efRatio);
-        setWhisper("victory stars");
-      } else if (payload.gesture === "middle_spark") {
-        middleFingerFlickerUntil = millis() + 500;
-        spawnMiddleFingerSparks(fx, fy);
       }
     })
     .on("broadcast", { event: "effect_trigger" }, ({ payload }) => {
@@ -1368,7 +1389,7 @@ function initRealtimeRoom() {
         payload.effectType,
         ex,
         ey,
-        payload.count || 6,
+        payload.count || 5,
         efRatio,
       );
     })
@@ -1437,14 +1458,16 @@ function broadcastHandState(hand, gestureName = null) {
       scale: estimateHandScale(hand),
       lampOn: lampOn && !isLampFadingOut,
       fistCharge: fistCharge,
+      isFistClosed: isHandFistClosed(hand),
       isPointing: isIndexPointing(hand),
       isHalfHeart: isHalfHeartPose(hand),
+      isVSign: isVSignPose(hand),
       gesture: gestureName,
     },
   });
 }
 
-function broadcastEffect(effectType, x, y, count = 6, throttleMs = 0) {
+function broadcastEffect(effectType, x, y, count = 5, throttleMs = 0) {
   if (!realtimeChannel || !channelSubscribed) return;
   const now = millis();
   if (throttleMs > 0 && now - lastTrailBroadcastTime < throttleMs) {
@@ -1619,6 +1642,8 @@ function captureNodFrame(hand, didWave) {
   }
 
   const pointing = Boolean(hand && isIndexPointing(hand));
+  const halfHeart = Boolean(hand && isHalfHeartPose(hand));
+  const vSign = Boolean(hand && isVSignPose(hand));
   const trailPos = pointing ? getPointingTrailPos(hand) : null;
   const effectsSnapshot = pendingNodEffects.slice();
   pendingNodEffects = [];
@@ -1630,9 +1655,12 @@ function captureNodFrame(hand, didWave) {
     scale: handScale,
     wave: Boolean(didWave),
     pointing,
+    halfHeart,
+    vSign,
     trailNx: trailPos ? constrain(trailPos.x / max(1, width), 0, 1) : nx,
     trailNy: trailPos ? constrain(trailPos.y / max(1, height), 0, 1) : ny,
     fistCharge: fistCharge,
+    isFistClosed: isHandFistClosed(hand),
     effects: effectsSnapshot,
   });
 
@@ -1672,18 +1700,24 @@ function playArchivedNodById(entryId) {
 
 function triggerReplayFrameEffects(frame, px, py, ratio) {
   if (frame.wave) {
-    spawnSandCluster(px, py, 5, ratio);
+    spawnSandCluster(px, py, 4, ratio);
+  }
+  if (frame.halfHeart && frameCount % 8 === 0) {
+    spawnHeartEffect(px, py - 14, ratio, 0.95);
+  }
+  if (frame.vSign && frameCount % 8 === 0) {
+    spawnVStarEffect(px, py - 34, ratio, 1.0);
   }
   if (frame.pointing) {
     const tx = (frame.trailNx ?? frame.nx) * width;
     const ty = (frame.trailNy ?? frame.ny) * height;
-    spawnSandCluster(tx, ty, 3, ratio);
+    spawnSandCluster(tx, ty, 2, ratio);
   }
   if (Array.isArray(frame.effects)) {
     for (const ef of frame.effects) {
       const ex = ef.nx * width;
       const ey = ef.ny * height;
-      applyRemoteEffect(ef.type, ex, ey, ef.count || 6, ratio);
+      applyRemoteEffect(ef.type, ex, ey, ef.count || 5, ratio);
     }
   }
 }
@@ -1699,11 +1733,16 @@ function updateReplayNod(ratio) {
   const px = frame.nx * width;
   const py = frame.ny * height;
   const clipScale = frame.scale || 1.45;
-  const pts = buildFallbackHand(
+  const pts = buildPoseHand(
     px,
     py,
     frame.tilt || 0,
-    (frame.fistCharge || 0) > 0.35,
+    {
+      isFist: Boolean(frame.isFistClosed || (frame.fistCharge || 0) > 0.35),
+      isPointing: Boolean(frame.pointing),
+      isHalfHeart: Boolean(frame.halfHeart),
+      isVSign: Boolean(frame.vSign),
+    },
     clipScale,
   );
   const center = p5.Vector.lerp(pts[0], pts[9], 0.52);
@@ -1734,454 +1773,6 @@ function updateReplayNod(ratio) {
 }
 
 // ==========================================
-// 6-B. 제스처 판별 & 빛 효과
-// ==========================================
-function isVictorySign(hand) {
-  if (!hand || !hand.points || hand.points.length < 21 || !hand.isWebcam) {
-    return false;
-  }
-  const pts = hand.points;
-  const wrist = pts[0];
-  const palmSize = max(1, dist(wrist.x, wrist.y, pts[9].x, pts[9].y));
-  const dIndex = dist(wrist.x, wrist.y, pts[8].x, pts[8].y) / palmSize;
-  const dMiddle = dist(wrist.x, wrist.y, pts[12].x, pts[12].y) / palmSize;
-  const dRing = dist(wrist.x, wrist.y, pts[16].x, pts[16].y) / palmSize;
-  const dPinky = dist(wrist.x, wrist.y, pts[20].x, pts[20].y) / palmSize;
-  const vSpread = dist(pts[8].x, pts[8].y, pts[12].x, pts[12].y) / palmSize;
-  return (
-    dIndex > 1.28 &&
-    dMiddle > 1.28 &&
-    dRing < 1.36 &&
-    dPinky < 1.4 &&
-    vSpread > 0.16
-  );
-}
-
-function isHalfHeartPose(hand) {
-  if (!hand || !hand.points || hand.points.length < 21) return false;
-  if (!hand.isWebcam) return false;
-  const pts = hand.points;
-  const wrist = pts[0];
-  const palmSize = max(1, dist(wrist.x, wrist.y, pts[9].x, pts[9].y));
-
-  const dIndex = dist(wrist.x, wrist.y, pts[8].x, pts[8].y) / palmSize;
-  const dMiddle = dist(wrist.x, wrist.y, pts[12].x, pts[12].y) / palmSize;
-  const dRing = dist(wrist.x, wrist.y, pts[16].x, pts[16].y) / palmSize;
-  const dPinky = dist(wrist.x, wrist.y, pts[20].x, pts[20].y) / palmSize;
-
-  const fingersCurvedArch =
-    dIndex >= 0.88 &&
-    dIndex <= 1.44 &&
-    dMiddle >= 0.84 &&
-    dMiddle <= 1.4 &&
-    dRing >= 0.78 &&
-    dRing <= 1.36 &&
-    dPinky >= 0.72 &&
-    dPinky <= 1.32;
-
-  const indexTipToMiddleTip =
-    dist(pts[8].x, pts[8].y, pts[12].x, pts[12].y) / palmSize;
-
-  return fingersCurvedArch && indexTipToMiddleTip < 0.72;
-}
-
-function spawnIndexTouchStrongLight(x, y, ratio = 1) {
-  const glowScale = max(0.45, ratio);
-  indexTouchBursts.push({
-    x,
-    y,
-    life: 1.0,
-    ratio: glowScale,
-  });
-
-  spawnSandCluster(x, y, 16, glowScale * 1.25);
-
-  for (let i = 0; i < 14; i++) {
-    const ang = (TWO_PI / 14) * i + random(-0.14, 0.14);
-    const spd = random(2.4, 5.8);
-    lightRays.push({
-      x,
-      y,
-      vx: cos(ang) * spd,
-      vy: sin(ang) * spd,
-      len: random(24, 58),
-      alpha: 235 * glowScale,
-    });
-  }
-}
-
-function updateIndexTouchBursts() {
-  for (let i = indexTouchBursts.length - 1; i >= 0; i--) {
-    const b = indexTouchBursts[i];
-    b.life -= 0.022;
-    if (b.life <= 0) {
-      indexTouchBursts.splice(i, 1);
-      continue;
-    }
-
-    const prog = 1 - b.life;
-    const pulse = 1 + 0.12 * sin(frameCount * 0.35);
-    const maxR = min(width, height) * 0.24;
-    const coreR = (18 + prog * maxR * 0.55) * pulse;
-    const outerR = 26 + prog * maxR;
-
-    push();
-    const ctx = drawingContext;
-    const grad = ctx.createRadialGradient(b.x, b.y, 2, b.x, b.y, outerR);
-    grad.addColorStop(0, `rgba(255, 252, 232, ${0.78 * b.life * b.ratio})`);
-    grad.addColorStop(0.32, `rgba(255, 224, 142, ${0.46 * b.life * b.ratio})`);
-    grad.addColorStop(0.68, `rgba(246, 196, 112, ${0.18 * b.life * b.ratio})`);
-    grad.addColorStop(1, "rgba(255, 224, 142, 0)");
-
-    ctx.save();
-    ctx.fillStyle = grad;
-    ctx.beginPath();
-    ctx.arc(b.x, b.y, outerR, 0, TWO_PI);
-    ctx.fill();
-    ctx.restore();
-
-    noFill();
-    stroke(255, 248, 214, b.life * 235 * b.ratio);
-    strokeWeight(2.4 * b.life + 0.6);
-    ellipse(b.x, b.y, outerR * 1.15, outerR * 1.15);
-
-    noStroke();
-    fill(255, 253, 242, b.life * 245 * b.ratio);
-    circle(b.x, b.y, min(42, coreR * 0.45));
-    pop();
-  }
-}
-
-function spawnVictoryStars(x, y, count = 9, ratio = 1) {
-  const glowScale = max(0.35, ratio);
-  for (let i = 0; i < count; i++) {
-    const spreadAng = random(-PI * 0.88, -PI * 0.12);
-    const speed = random(3.2, 7.2);
-    victoryStars.push({
-      x: x + random(-14, 14),
-      y: y + random(-10, 10),
-      vx: cos(spreadAng) * speed + random(-0.8, 0.8),
-      vy: sin(spreadAng) * speed - random(0.8, 2.2),
-      gravity: random(0.14, 0.2),
-      bounce: random(0.46, 0.64),
-      floorY: min(height - 36, y + random(55, 155)),
-      outerR: random(6.5, 12.5),
-      innerR: random(2.8, 5.4),
-      rot: random(TWO_PI),
-      rotSpeed: random(-0.12, 0.12),
-      phase: random(TWO_PI),
-      life: 1.0,
-      decay: random(0.011, 0.017),
-      alphaScale: glowScale,
-      tintKind: i % 3,
-    });
-  }
-}
-
-function updateVictoryStars() {
-  for (let i = victoryStars.length - 1; i >= 0; i--) {
-    const st = victoryStars[i];
-    st.vy += st.gravity;
-    st.x += st.vx;
-    st.y += st.vy;
-    st.vx *= 0.992;
-    st.rot += st.rotSpeed;
-    st.phase += 0.14;
-    st.life -= st.decay;
-
-    if (st.y >= st.floorY && st.vy > 0) {
-      st.y = st.floorY;
-      st.vy = -abs(st.vy) * st.bounce;
-      st.vx *= 0.82;
-      st.rotSpeed *= 0.85;
-    }
-
-    if (st.life <= 0) {
-      victoryStars.splice(i, 1);
-      continue;
-    }
-
-    const twinkle = 0.78 + 0.22 * sin(st.phase);
-    const fade = pow(st.life, 0.85) * st.alphaScale * twinkle;
-    if (fade <= 0.01) continue;
-
-    push();
-    translate(st.x, st.y);
-    const ctx = drawingContext;
-    const haloR = st.outerR * 2.55;
-    const grad = ctx.createRadialGradient(0, 0, 1, 0, 0, haloR);
-    if (st.tintKind === 0) {
-      grad.addColorStop(0, `rgba(255, 244, 198, ${0.42 * fade})`);
-      grad.addColorStop(0.55, `rgba(252, 214, 134, ${0.15 * fade})`);
-    } else if (st.tintKind === 1) {
-      grad.addColorStop(0, `rgba(255, 232, 184, ${0.4 * fade})`);
-      grad.addColorStop(0.55, `rgba(244, 194, 152, ${0.14 * fade})`);
-    } else {
-      grad.addColorStop(0, `rgba(255, 248, 224, ${0.42 * fade})`);
-      grad.addColorStop(0.55, `rgba(218, 226, 255, ${0.14 * fade})`);
-    }
-    grad.addColorStop(1, "rgba(255, 244, 198, 0)");
-    ctx.save();
-    ctx.fillStyle = grad;
-    ctx.beginPath();
-    ctx.arc(0, 0, haloR, 0, TWO_PI);
-    ctx.fill();
-    ctx.restore();
-
-    rotate(st.rot);
-    noStroke();
-    fill(255, 241, 190, 235 * fade);
-    drawCuteStarShape(st.outerR, st.innerR, 5);
-    fill(255, 252, 238, 220 * fade);
-    circle(0, 0, st.innerR * 0.9);
-    pop();
-  }
-}
-
-function isMiddleFingerEasterEgg(hand) {
-  if (!hand || !hand.points || hand.points.length < 21 || !hand.isWebcam) {
-    return false;
-  }
-  const pts = hand.points;
-  const wrist = pts[0];
-  const palmSize = max(1, dist(wrist.x, wrist.y, pts[9].x, pts[9].y));
-  const dIndex = dist(wrist.x, wrist.y, pts[8].x, pts[8].y) / palmSize;
-  const dMiddle = dist(wrist.x, wrist.y, pts[12].x, pts[12].y) / palmSize;
-  const dRing = dist(wrist.x, wrist.y, pts[16].x, pts[16].y) / palmSize;
-  const dPinky = dist(wrist.x, wrist.y, pts[20].x, pts[20].y) / palmSize;
-  return dMiddle > 1.52 && dIndex < 1.24 && dRing < 1.24 && dPinky < 1.28;
-}
-
-function spawnHeartLightEffect(x, y, ratio) {
-  const heartNodes = [];
-  for (let i = 0; i < 34; i++) {
-    const t = map(i, 0, 34, 0, TWO_PI);
-    const hx = 16 * pow(sin(t), 3);
-    const hy = -(13 * cos(t) - 5 * cos(2 * t) - 2 * cos(3 * t) - cos(4 * t));
-    heartNodes.push({
-      ox: hx * 3.8,
-      oy: hy * 3.8,
-      phase: random(TWO_PI),
-    });
-  }
-  jointLightEffects.push({
-    kind: "heart",
-    x,
-    y,
-    life: 1.0,
-    ratio: max(0.35, ratio),
-    heartNodes,
-  });
-}
-
-function spawnBirdLightEffect(x, y, ratio) {
-  const feathers = [];
-  for (let i = 0; i < 24; i++) {
-    const dir = i % 2 === 0 ? -1 : 1;
-    feathers.push({
-      x: x + dir * random(8, 82),
-      y: y + random(-18, 18),
-      vx: dir * random(0.6, 2.1) + random(-0.25, 0.25),
-      vy: random(-2.2, -0.6),
-      len: random(11, 22),
-      ang: dir * random(0.2, 0.65),
-    });
-  }
-  jointLightEffects.push({
-    kind: "bird",
-    x,
-    y,
-    life: 1.0,
-    ratio: max(0.35, ratio),
-    feathers,
-  });
-}
-
-function spawnMiddleFingerSparks(x, y) {
-  for (let i = 0; i < 28; i++) {
-    const ang = random(-PI * 0.92, -PI * 0.08);
-    const spd = random(2.2, 6.5);
-    sparkParticles.push({
-      x,
-      y,
-      vx: cos(ang) * spd,
-      vy: sin(ang) * spd,
-      life: 1.0,
-    });
-  }
-}
-
-function updateJointAndEasterEffects(hand, ratio) {
-  if (lampOn && hand && hand.points && hand.center) {
-    if (isVictorySign(hand) && millis() - lastVictoryStarTime > 950) {
-      lastVictoryStarTime = millis();
-      const vx = (hand.points[8].x + hand.points[12].x) * 0.5;
-      const vy = (hand.points[8].y + hand.points[12].y) * 0.5;
-      spawnVictoryStars(vx, vy, 9, ratio);
-      recordNodEffect("v_star", vx, vy, 9);
-      broadcastHandState(hand, "victory_stars");
-      setWhisper("victory stars");
-    }
-
-    if (
-      hand.points[12] &&
-      isMiddleFingerEasterEgg(hand) &&
-      millis() - lastMiddleFingerTime > 2200
-    ) {
-      lastMiddleFingerTime = millis();
-      middleFingerFlickerUntil = millis() + 500;
-      spawnMiddleFingerSparks(hand.points[12].x, hand.points[12].y);
-      recordNodEffect("spark", hand.points[12].x, hand.points[12].y, 28);
-      broadcastHandState(hand, "middle_spark");
-    }
-  }
-
-  const canTriggerJointEffect =
-    lampOn &&
-    ratio > 0 &&
-    appMode === "together" &&
-    peerConnected &&
-    friendHand.hasRemote &&
-    hand &&
-    hand.center &&
-    hand.points &&
-    hand.points[0] &&
-    hand.points[8];
-
-  if (canTriggerJointEffect) {
-    const minDim = min(width, height);
-    const myIndex = hand.points[8];
-    const friendIndex = createVector(friendHand.indexX, friendHand.indexY);
-    const dIndexTips = dist(myIndex.x, myIndex.y, friendIndex.x, friendIndex.y);
-
-    if (
-      dIndexTips < max(34, minDim * 0.068) &&
-      millis() - lastIndexTouchTime > 1200
-    ) {
-      lastIndexTouchTime = millis();
-      const tx = (myIndex.x + friendIndex.x) * 0.5;
-      const ty = (myIndex.y + friendIndex.y) * 0.5;
-      overlapPulse = max(overlapPulse, 1.0);
-      spawnIndexTouchStrongLight(tx, ty, ratio);
-      recordNodEffect("index_touch", tx, ty, 16);
-      broadcastHandState(hand, "index_touch");
-      setWhisper("index light");
-    }
-
-    const myWrist = hand.points[0];
-    const friendWrist = createVector(friendHand.wristX, friendHand.wristY);
-    const dWrists = dist(myWrist.x, myWrist.y, friendWrist.x, friendWrist.y);
-    const myAxis = p5.Vector.sub(hand.points[9] || hand.center, myWrist);
-    const friendAxis = createVector(
-      friendHand.x - friendHand.wristX,
-      friendHand.y - friendHand.wristY,
-    );
-    const crossMag = abs(myAxis.x * friendAxis.y - myAxis.y * friendAxis.x);
-    const normMag = max(1, myAxis.mag() * friendAxis.mag());
-    const sinAngleBetweenHands = crossMag / normMag;
-
-    if (
-      dWrists < max(56, minDim * 0.115) &&
-      sinAngleBetweenHands > 0.34 &&
-      millis() - lastWristCrossTime > 1600
-    ) {
-      lastWristCrossTime = millis();
-      const wx = (myWrist.x + friendWrist.x) * 0.5;
-      const wy = (myWrist.y + friendWrist.y) * 0.5;
-      overlapPulse = max(overlapPulse, 0.85);
-      spawnBirdLightEffect(wx, wy, ratio);
-      recordNodEffect("bird", wx, wy, 1);
-      broadcastHandState(hand, "wrist_cross");
-      setWhisper("feather shadow");
-    }
-
-    const dHands = dist(
-      hand.center.x,
-      hand.center.y,
-      friendHand.x,
-      friendHand.y,
-    );
-    const mx = (hand.center.x + friendHand.x) * 0.5;
-    const my = (hand.center.y + friendHand.y) * 0.5;
-    const myHalfHeart = isHalfHeartPose(hand);
-    const friendHalfHeart = Boolean(friendHand.isHalfHeart);
-
-    if (
-      myHalfHeart &&
-      (friendHalfHeart || dHands < max(78, minDim * 0.155)) &&
-      dHands < max(115, minDim * 0.22) &&
-      millis() - lastHeartEffectTime > 2400
-    ) {
-      lastHeartEffectTime = millis();
-      overlapPulse = max(overlapPulse, 1.0);
-      spawnHeartLightEffect(mx, my, ratio);
-      recordNodEffect("heart", mx, my, 1);
-      broadcastHandState(hand, "joint_heart");
-      setWhisper("heart shadow");
-    }
-  }
-
-  updateIndexTouchBursts();
-  updateVictoryStars();
-
-  for (let i = jointLightEffects.length - 1; i >= 0; i--) {
-    const ef = jointLightEffects[i];
-    ef.life -= ef.kind === "heart" ? 0.009 : 0.011;
-    if (ef.life <= 0) {
-      jointLightEffects.splice(i, 1);
-      continue;
-    }
-    push();
-    if (ef.kind === "heart") {
-      const pulse = 1 + 0.07 * sin(frameCount * 0.22);
-      noFill();
-      stroke(255, 190, 142, ef.life * 155 * ef.ratio);
-      strokeWeight(1.8);
-      const r = (1 - ef.life) * 165 + 18;
-      ellipse(ef.x, ef.y, r, r);
-      noStroke();
-      for (let hn of ef.heartNodes) {
-        const tw = 0.65 + 0.35 * sin(frameCount * 0.14 + hn.phase);
-        fill(255, 190, 142, ef.life * 215 * tw * ef.ratio);
-        ellipse(ef.x + hn.ox * pulse, ef.y + hn.oy * pulse, 4.5, 4.5);
-      }
-    } else if (ef.kind === "bird") {
-      const flap = sin(frameCount * 0.32) * 14;
-      noStroke();
-      fill(228, 238, 255, ef.life * 45 * ef.ratio);
-      ellipse(ef.x - 45, ef.y + flap * 0.35, 95, 28);
-      ellipse(ef.x + 45, ef.y + flap * 0.35, 95, 28);
-      stroke(228, 238, 255, ef.life * 200 * ef.ratio);
-      strokeWeight(1.8);
-      for (let f of ef.feathers) {
-        f.x += f.vx;
-        f.y += f.vy;
-        f.vy += 0.02;
-        line(f.x, f.y, f.x + cos(f.ang) * f.len, f.y + sin(f.ang) * f.len);
-      }
-    }
-    pop();
-  }
-
-  for (let i = sparkParticles.length - 1; i >= 0; i--) {
-    const sp = sparkParticles[i];
-    sp.x += sp.vx;
-    sp.y += sp.vy;
-    sp.vy += 0.17;
-    sp.life -= 0.032;
-    if (sp.life <= 0) {
-      sparkParticles.splice(i, 1);
-      continue;
-    }
-    push();
-    stroke(255, 215, 95, sp.life * 255);
-    strokeWeight(2.2);
-    line(sp.x, sp.y, sp.x - sp.vx * 1.5, sp.y - sp.vy * 1.5);
-    pop();
-  }
-}
-
-// ==========================================
 // 7. 메인 렌더링 루프
 // ==========================================
 function draw() {
@@ -2194,6 +1785,10 @@ function draw() {
     peerLampLit = false;
     appMode = "alone";
     friendHand.fistCharge = 0;
+    friendHand.isFistClosed = false;
+    friendHand.isPointing = false;
+    friendHand.isHalfHeart = false;
+    friendHand.isVSign = false;
     friendHand.hasRemote = false;
   } else if (peerConnected) {
     appMode = "together";
@@ -2210,14 +1805,12 @@ function draw() {
   friendWarmthGlow = max(friendHand.fistCharge * 0.7, friendWarmthGlow - 0.015);
 
   const ratio = updateLampThreeMinuteCycle();
-  const flickerFactor =
-    millis() < middleFingerFlickerUntil ? random(0.35, 1.2) : 1.0;
 
   drawPastelWallpaper(ratio);
   drawAmbientSky(ratio);
   drawMoonlightGlow(ratio);
   drawSmallNightWindow(ratio);
-  drawCornerLamp(ratio * flickerFactor);
+  drawCornerLamp(ratio);
   drawTopRightStarGraphic();
   drawTopRightEnvelopeButton();
   drawTopRightMailboxLogo();
@@ -2273,6 +1866,18 @@ function draw() {
     }
   }
 
+  if (lampOn && friendHand.hasRemote && friendHand.isPointing && ratio > 0.01) {
+    if (frameCount % 2 === 0) {
+      friendTrail.push({
+        x: friendHand.indexX,
+        y: friendHand.indexY,
+        spread: random(3, 11),
+        createdAt: nowMs,
+      });
+      if (friendTrail.length > 140) friendTrail.shift();
+    }
+  }
+
   if (lampOn && savedTrail.length > 0) {
     drawSandTrail(savedTrail, 210 * max(0.2, ratio), nowMs);
   } else if (!lampOn && fadingTrail) {
@@ -2291,8 +1896,9 @@ function draw() {
     friendTrail = [];
   }
 
-  updateJointAndEasterEffects(hand, ratio);
   updateReplayNod(ratio);
+  updateHeartEffects();
+  updateVStarEffects();
   updateLightRays();
   updateSandDust();
   drawBottomModeLabel(ratio);
@@ -2369,7 +1975,7 @@ function getSmoothHandData() {
       smoothLandmarks = mapped.map((v) => v.copy());
     } else {
       for (let i = 0; i < mapped.length; i++) {
-        smoothLandmarks[i].lerp(mapped[i], 0.55);
+        smoothLandmarks[i].lerp(mapped[i], 0.62);
       }
     }
     let center = p5.Vector.lerp(smoothLandmarks[0], smoothLandmarks[9], 0.52);
@@ -2382,7 +1988,18 @@ function getSmoothHandData() {
     let vx = ptr.x - (prevCenter ? prevCenter.x : ptr.x);
     let vy = ptr.y - (prevCenter ? prevCenter.y : ptr.y);
     let tilt = constrain(vx * 0.012 + vy * 0.004, -0.35, 0.35);
-    let pts = buildFallbackHand(ptr.x, ptr.y, tilt, manualFistHeld, 1.45);
+    let pts = buildPoseHand(
+      ptr.x,
+      ptr.y,
+      tilt,
+      {
+        isFist: manualFistHeld,
+        isPointing: manualPointingActive,
+        isHalfHeart: false,
+        isVSign: false,
+      },
+      1.45,
+    );
     let center = p5.Vector.lerp(pts[0], pts[9], 0.52);
     return { points: pts, center: center, isWebcam: false };
   }
@@ -2390,9 +2007,15 @@ function getSmoothHandData() {
   return null;
 }
 
-function buildFallbackHand(cx, cy, tilt, isFist = false, handScale = 1.45) {
+function buildPoseHand(cx, cy, tilt, pose = {}, handScale = 1.45) {
   let pts = new Array(21);
   const s = handScale;
+  const isFist = Boolean(pose.isFist);
+  const isPointing = Boolean(pose.isPointing && !isFist);
+  const isVSign = Boolean(pose.isVSign && !isFist && !isPointing);
+  const isHalfHeart = Boolean(
+    pose.isHalfHeart && !isFist && !isPointing && !isVSign,
+  );
 
   function rot(dx, dy) {
     const sx = dx * s;
@@ -2408,19 +2031,39 @@ function buildFallbackHand(cx, cy, tilt, isFist = false, handScale = 1.45) {
   pts[3] = rot(-52, -4);
   pts[4] = rot(isFist ? -32 : -68, isFist ? -16 : -22);
 
-  let fingers = isFist
-    ? [
-        { s: 5, bx: -22, by: -12, tx: -20, ty: -30 },
-        { s: 9, bx: -7, by: -15, tx: -6, ty: -34 },
-        { s: 13, bx: 9, by: -13, tx: 10, ty: -31 },
-        { s: 17, bx: 23, by: -9, tx: 22, ty: -26 },
-      ]
-    : [
-        { s: 5, bx: -24, by: -14, tx: -30, ty: -68 },
-        { s: 9, bx: -8, by: -18, tx: -8, ty: -78 },
-        { s: 13, bx: 10, by: -16, tx: 14, ty: -72 },
-        { s: 17, bx: 25, by: -10, tx: 34, ty: -56 },
-      ];
+  let indexTip = { x: -30, y: -68 };
+  let middleTip = { x: -8, y: -78 };
+  let ringTip = { x: 14, y: -72 };
+  let pinkyTip = { x: 34, y: -56 };
+
+  if (isFist) {
+    indexTip = { x: -20, y: -30 };
+    middleTip = { x: -6, y: -34 };
+    ringTip = { x: 10, y: -31 };
+    pinkyTip = { x: 22, y: -26 };
+  } else if (isPointing) {
+    indexTip = { x: -22, y: -86 };
+    middleTip = { x: -7, y: -34 };
+    ringTip = { x: 10, y: -31 };
+    pinkyTip = { x: 22, y: -26 };
+  } else if (isVSign) {
+    indexTip = { x: -34, y: -84 };
+    middleTip = { x: 14, y: -84 };
+    ringTip = { x: 10, y: -31 };
+    pinkyTip = { x: 22, y: -26 };
+  } else if (isHalfHeart) {
+    indexTip = { x: -16, y: -62 };
+    middleTip = { x: -12, y: -64 };
+    ringTip = { x: 4, y: -58 };
+    pinkyTip = { x: 18, y: -50 };
+  }
+
+  const fingers = [
+    { s: 5, bx: -24, by: -14, tx: indexTip.x, ty: indexTip.y },
+    { s: 9, bx: -8, by: -18, tx: middleTip.x, ty: middleTip.y },
+    { s: 13, bx: 10, by: -16, tx: ringTip.x, ty: ringTip.y },
+    { s: 17, bx: 25, by: -10, tx: pinkyTip.x, ty: pinkyTip.y },
+  ];
 
   for (let f of fingers) {
     for (let k = 0; k < 4; k++) {
@@ -2563,14 +2206,14 @@ function computeConvexHull(points) {
 function updateFriendShadow(ratio) {
   friendHand.t += 0.012;
   if (friendHand.hasRemote && millis() - lastPeerSeenTime < 18000) {
-    friendHand.x = lerp(friendHand.x, friendHand.targetX, 0.28);
-    friendHand.y = lerp(friendHand.y, friendHand.targetY, 0.28);
-    friendHand.wristX = lerp(friendHand.wristX, friendHand.targetWristX, 0.28);
-    friendHand.wristY = lerp(friendHand.wristY, friendHand.targetWristY, 0.28);
-    friendHand.indexX = lerp(friendHand.indexX, friendHand.targetIndexX, 0.28);
-    friendHand.indexY = lerp(friendHand.indexY, friendHand.targetIndexY, 0.28);
-    friendHand.tilt = lerp(friendHand.tilt, friendHand.targetTilt, 0.25);
-    friendHand.scale = lerp(friendHand.scale, friendHand.targetScale, 0.2);
+    friendHand.x = lerp(friendHand.x, friendHand.targetX, 0.34);
+    friendHand.y = lerp(friendHand.y, friendHand.targetY, 0.34);
+    friendHand.wristX = lerp(friendHand.wristX, friendHand.targetWristX, 0.34);
+    friendHand.wristY = lerp(friendHand.wristY, friendHand.targetWristY, 0.34);
+    friendHand.indexX = lerp(friendHand.indexX, friendHand.targetIndexX, 0.34);
+    friendHand.indexY = lerp(friendHand.indexY, friendHand.targetIndexY, 0.34);
+    friendHand.tilt = lerp(friendHand.tilt, friendHand.targetTilt, 0.3);
+    friendHand.scale = lerp(friendHand.scale, friendHand.targetScale, 0.28);
   } else {
     friendHand.hasRemote = false;
     friendHand.x = width / 2 + cos(friendHand.t) * 60;
@@ -2583,15 +2226,29 @@ function updateFriendShadow(ratio) {
     friendHand.scale = 1.45;
   }
 
-  let fPts = buildFallbackHand(
+  let fPts = buildPoseHand(
     friendHand.x,
     friendHand.y,
     friendHand.hasRemote ? friendHand.tilt : PI + sin(friendHand.t * 0.7) * 0.2,
-    friendHand.fistCharge > 0.35,
+    {
+      isFist: friendHand.isFistClosed || friendHand.fistCharge > 0.35,
+      isPointing: friendHand.isPointing,
+      isHalfHeart: friendHand.isHalfHeart,
+      isVSign: friendHand.isVSign,
+    },
     friendHand.scale,
   );
   let fCenter = p5.Vector.lerp(fPts[0], fPts[9], 0.5);
   renderTrueHandShadow({ points: fPts, center: fCenter }, 0.78 * ratio, true);
+
+  if (friendHand.hasRemote && ratio > 0.01) {
+    if (friendHand.isHalfHeart && frameCount % 12 === 0) {
+      spawnHeartEffect(friendHand.x, friendHand.y - 16, ratio, 0.92);
+    }
+    if (friendHand.isVSign && frameCount % 12 === 0) {
+      spawnVStarEffect(friendHand.x, friendHand.y - 36, ratio, 0.95);
+    }
+  }
 
   if (friendWarmthGlow > 0.02 && ratio > 0) {
     push();
@@ -2718,34 +2375,145 @@ function drawFistWarmth(center, palmSize, charge, ratio) {
   pop();
 }
 
+// ==========================================
+// 7-B. 하트 & 브이 별 이펙트
+// ==========================================
+function drawHeartShape(x, y, size) {
+  beginShape();
+  vertex(x, y + size * 0.35);
+  bezierVertex(
+    x - size * 0.68,
+    y - size * 0.12,
+    x - size * 0.48,
+    y - size * 0.78,
+    x,
+    y - size * 0.34,
+  );
+  bezierVertex(
+    x + size * 0.48,
+    y - size * 0.78,
+    x + size * 0.68,
+    y - size * 0.12,
+    x,
+    y + size * 0.35,
+  );
+  endShape(CLOSE);
+}
+
+function spawnHeartEffect(x, y, alphaScale = 1, scale = 1) {
+  if (heartEffects.length >= 24) heartEffects.shift();
+  heartEffects.push({
+    x: x + random(-8, 8),
+    y: y + random(-6, 6),
+    vx: random(-0.35, 0.35),
+    vy: random(-1.1, -0.55),
+    size: random(13, 19) * scale,
+    swayPhase: random(TWO_PI),
+    alpha: 215 * max(0.25, alphaScale),
+  });
+}
+
+function updateHeartEffects() {
+  for (let i = heartEffects.length - 1; i >= 0; i--) {
+    const h = heartEffects[i];
+    h.x += h.vx + sin(frameCount * 0.05 + h.swayPhase) * 0.32;
+    h.y += h.vy;
+    h.alpha -= 3.1;
+    if (h.alpha <= 0) {
+      heartEffects.splice(i, 1);
+      continue;
+    }
+    push();
+    noStroke();
+    fill(255, 178, 194, h.alpha);
+    drawHeartShape(h.x, h.y, h.size);
+    pop();
+  }
+}
+
+function spawnVStarEffect(x, y, alphaScale = 1, scale = 1) {
+  if (vStarEffects.length >= 24) vStarEffects.shift();
+  vStarEffects.push({
+    x: x + random(-10, 10),
+    y: y + random(-10, 6),
+    vx: random(-0.4, 0.4),
+    vy: random(-1.05, -0.45),
+    outerR: random(9, 13) * scale,
+    innerR: random(4, 5.8) * scale,
+    rot: random(-0.25, 0.25),
+    vRot: random(-0.025, 0.025),
+    alpha: 225 * max(0.25, alphaScale),
+  });
+}
+
+function updateVStarEffects() {
+  for (let i = vStarEffects.length - 1; i >= 0; i--) {
+    const st = vStarEffects[i];
+    st.x += st.vx;
+    st.y += st.vy;
+    st.rot += st.vRot;
+    st.alpha -= 3.4;
+    if (st.alpha <= 0) {
+      vStarEffects.splice(i, 1);
+      continue;
+    }
+    push();
+    translate(st.x, st.y);
+    rotate(st.rot);
+    noStroke();
+    fill(255, 228, 148, st.alpha);
+    drawCuteStarShape(st.outerR, st.innerR, 5);
+    fill(255, 250, 224, st.alpha * 0.85);
+    circle(0, 0, st.innerR * 0.9);
+    pop();
+  }
+}
+
 function runGestures(hand, ratio) {
   let c = hand.center;
   let pts = hand.points;
   let didWave = false;
   let wrist = pts[0];
   let palmSize = max(1, dist(wrist.x, wrist.y, pts[9].x, pts[9].y));
-  let isFistClosed = false;
+  let isFistClosed = isHandFistClosed(hand);
+  let pointing = !isFistClosed && isIndexPointing(hand);
+  let vSign = !isFistClosed && !pointing && isVSignPose(hand);
+  let halfHeart = !isFistClosed && !pointing && !vSign && isHalfHeartPose(hand);
+  const nowMs = millis();
 
-  if (hand.isWebcam) {
-    let dIndex = dist(wrist.x, wrist.y, pts[8].x, pts[8].y) / palmSize;
-    let dMiddle = dist(wrist.x, wrist.y, pts[12].x, pts[12].y) / palmSize;
-    let dRing = dist(wrist.x, wrist.y, pts[16].x, pts[16].y) / palmSize;
-    let dPinky = dist(wrist.x, wrist.y, pts[20].x, pts[20].y) / palmSize;
-    isFistClosed =
-      dIndex < 1.15 && dMiddle < 1.15 && dRing < 1.15 && dPinky < 1.22;
-
-    if (!isFistClosed && isIndexPointing(hand)) {
-      if (frameCount % 3 === 0) {
-        spawnSandCluster(pts[8].x, pts[8].y, 2, ratio);
-        recordNodEffect("sand", pts[8].x, pts[8].y, 2);
-        broadcastEffect("sand", pts[8].x, pts[8].y, 2, 180);
-      }
-      if (appMode !== "alone") {
-        setWhisper("starlight");
-      }
+  if (hand.isWebcam && pointing) {
+    if (frameCount % 3 === 0) {
+      spawnSandCluster(pts[8].x, pts[8].y, 2, ratio);
+      recordNodEffect("sand", pts[8].x, pts[8].y, 2);
+      broadcastEffect("sand", pts[8].x, pts[8].y, 2, 180);
     }
-  } else {
-    isFistClosed = manualFistHeld;
+    if (appMode !== "alone") {
+      setWhisper("starlight");
+    }
+  }
+
+  if (hand.isWebcam && vSign) {
+    if (nowMs - lastVStarSpawnTime > 240) {
+      lastVStarSpawnTime = nowMs;
+      const vx = (pts[8].x + pts[12].x) * 0.5;
+      const vy = (pts[8].y + pts[12].y) * 0.5 - 16;
+      spawnVStarEffect(vx, vy, ratio, 1.05);
+      recordNodEffect("vstar", vx, vy, 1);
+      broadcastEffect("vstar", vx, vy, 1, 260);
+      setWhisper("v star");
+    }
+  }
+
+  if (hand.isWebcam && halfHeart) {
+    if (nowMs - lastHeartSpawnTime > 260) {
+      lastHeartSpawnTime = nowMs;
+      const hx = c.x;
+      const hy = c.y - palmSize * 0.35;
+      spawnHeartEffect(hx, hy, ratio, 1.0);
+      recordNodEffect("heart", hx, hy, 1);
+      broadcastEffect("heart", hx, hy, 1, 280);
+      setWhisper("heart");
+    }
   }
 
   if (isFistClosed) {
@@ -2755,21 +2523,10 @@ function runGestures(hand, ratio) {
     setWhisper("holding warmth");
   } else {
     if (wasFistClosed && fistCharge > 0.28) {
-      let burstCount = floor(8 + fistCharge * 12);
+      let burstCount = floor(8 + fistCharge * 10);
       spawnSandCluster(c.x, c.y, burstCount, ratio);
       recordNodEffect("sand", c.x, c.y, burstCount);
-      for (let i = 0; i < 6; i++) {
-        let ang = (TWO_PI / 6) * i + random(-0.25, 0.25);
-        lightRays.push({
-          x: c.x,
-          y: c.y,
-          vx: cos(ang) * random(1.1, 2.6) * (0.6 + fistCharge),
-          vy: sin(ang) * random(1.1, 2.6) * (0.6 + fistCharge),
-          len: random(14, 30),
-          alpha: 165 * ratio * fistCharge,
-        });
-      }
-      overlapPulse = max(overlapPulse, fistCharge * 0.65);
+      overlapPulse = max(overlapPulse, fistCharge * 0.6);
       setWhisper("released");
       broadcastHandState(hand, "fist_release");
     }
@@ -2809,21 +2566,17 @@ function runGestures(hand, ratio) {
 
   if (prevCenter) {
     let speed = dist(c.x, c.y, prevCenter.x, prevCenter.y);
-    if (speed > 7) {
+    if (speed > 12) {
       didWave = true;
-      let angle =
-        atan2(c.y - prevCenter.y, c.x - prevCenter.x) + random(-0.4, 0.4);
-      lightRays.push({
-        x: c.x,
-        y: c.y,
-        vx: cos(angle) * random(1.2, 3.2),
-        vy: sin(angle) * random(1.2, 3.2),
-        len: random(16, 42),
-        alpha: 170 * ratio,
-      });
-      spawnSandCluster(c.x, c.y, 3, ratio);
-      recordNodEffect("sand", c.x, c.y, 3);
-      if (!isFistClosed && warmthBridge <= 0.1 && !isIndexPointing(hand)) {
+      spawnSandCluster(c.x, c.y, 2, ratio);
+      recordNodEffect("sand", c.x, c.y, 2);
+      if (
+        !isFistClosed &&
+        warmthBridge <= 0.1 &&
+        !pointing &&
+        !vSign &&
+        !halfHeart
+      ) {
         setWhisper("wave");
         broadcastHandState(hand, "wave");
       }
@@ -2836,8 +2589,14 @@ function runGestures(hand, ratio) {
     overlapPulse = max(overlapPulse, 0.55);
     const ox = (c.x + friendHand.x) * 0.5;
     const oy = (c.y + friendHand.y) * 0.5;
-    spawnSandCluster(ox, oy, 4, ratio);
-    recordNodEffect("sand", ox, oy, 4);
+    spawnSandCluster(ox, oy, 3, ratio);
+    recordNodEffect("sand", ox, oy, 3);
+    if (nowMs - lastHeartSpawnTime > 320) {
+      lastHeartSpawnTime = nowMs;
+      spawnHeartEffect(ox, oy - 12, ratio, 1.05);
+      recordNodEffect("heart", ox, oy - 12, 1);
+      broadcastEffect("heart", ox, oy - 12, 1, 320);
+    }
     if (fistCharge <= 0.15) {
       setWhisper("overlap");
     }
@@ -3323,7 +3082,7 @@ function mouseReleased() {
   if (mouseButton === RIGHT && manualFistHeld) {
     manualFistHeld = false;
     if (fistCharge > 0.25) {
-      const burstCount = 12;
+      const burstCount = 10;
       spawnSandCluster(mouseX, mouseY, burstCount, 1);
       recordNodEffect("sand", mouseX, mouseY, burstCount);
       broadcastEffect("sand", mouseX, mouseY, burstCount, 0);
@@ -3336,45 +3095,9 @@ function keyPressed() {
     if (!lampOn) turnLampOn({ broadcast: true });
     const ex = width * 0.5;
     const ey = height * 0.5;
-    spawnSandCluster(ex, ey, 14, 1);
-    recordNodEffect("sand", ex, ey, 14);
-    broadcastEffect("sand", ex, ey, 14, 0);
-  } else if (key === "2") {
-    if (!lampOn) turnLampOn({ broadcast: true });
-    const ex = width * 0.5;
-    const ey = height * 0.48;
-    spawnHeartLightEffect(ex, ey, 1);
-    recordNodEffect("heart", ex, ey, 1);
-    broadcastEffect("heart", ex, ey, 1, 0);
-  } else if (key === "3") {
-    if (!lampOn) turnLampOn({ broadcast: true });
-    const ex = width * 0.5;
-    const ey = height * 0.45;
-    spawnBirdLightEffect(ex, ey, 1);
-    recordNodEffect("bird", ex, ey, 1);
-    broadcastEffect("bird", ex, ey, 1, 0);
-  } else if (key === "4") {
-    if (!lampOn) turnLampOn({ broadcast: true });
-    const ex = width * 0.5;
-    const ey = height * 0.42;
-    middleFingerFlickerUntil = millis() + 500;
-    spawnMiddleFingerSparks(ex, ey);
-    recordNodEffect("spark", ex, ey, 28);
-    broadcastEffect("spark", ex, ey, 28, 0);
-  } else if (key === "5") {
-    if (!lampOn) turnLampOn({ broadcast: true });
-    const ex = width * 0.5;
-    const ey = height * 0.46;
-    spawnVictoryStars(ex, ey, 9, 1);
-    recordNodEffect("v_star", ex, ey, 9);
-    broadcastEffect("v_star", ex, ey, 9, 0);
-  } else if (key === "6") {
-    if (!lampOn) turnLampOn({ broadcast: true });
-    const ex = width * 0.5;
-    const ey = height * 0.46;
-    spawnIndexTouchStrongLight(ex, ey, 1);
-    recordNodEffect("index_touch", ex, ey, 16);
-    broadcastEffect("index_touch", ex, ey, 16, 0);
+    spawnSandCluster(ex, ey, 12, 1);
+    recordNodEffect("sand", ex, ey, 12);
+    broadcastEffect("sand", ex, ey, 12, 0);
   } else if (key === "p" || key === "P") {
     manualPointingActive = !manualPointingActive;
   } else if (key === "m" || key === "M") {
@@ -3386,10 +3109,8 @@ function keyPressed() {
     savedTrail = [];
     friendTrail = [];
     sandParticles = [];
+    heartEffects = [];
+    vStarEffects = [];
     lightRays = [];
-    victoryStars = [];
-    indexTouchBursts = [];
-    jointLightEffects = [];
-    sparkParticles = [];
   }
 }
