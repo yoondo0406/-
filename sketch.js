@@ -4,20 +4,14 @@
 const REALTIME_CONFIG = {
   enabled: true,
   supabaseUrl: "https://hxvxpkhlrxvushlvtrzy.supabase.co",
-  supabaseAnonKey:
-    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Imh4dnhwa2hscnh2dXNobHZ0cnp5Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTYwMDQxNDAsImV4cCI6MjExMTU4MDE0MH0.QIfSoeZaD93kv8q-atg1uLfeLC8csfofIj82XveeDdI",
-  sendIntervalMs: 180, // 게이트웨이 요청 폭주 완화를 위한 전송 간격
-  heartbeatIntervalMs: 6000, // 접속 유지용 하트비트 간격
+  supabaseAnonKey: "sb_publishable_E6m0WuH1V5XjfOKAhjhMQ_PZZZT_io",
+  sendIntervalMs: 160,
+  heartbeatIntervalMs: 6000,
 };
 
-// 매번 초대 링크를 보내지 않고 함께 머무는 고정 방 기본값
 const DEFAULT_ROOM_ID = "our-night-room";
-
-// 조명 제한 시간: 3분 (타이머 UI 미표시, 만료 시 불빛 & 음악 스르르 소등)
 const LAMP_DURATION_MS = 3 * 60 * 1000;
 const LAMP_FADE_OUT_MS = 2200;
-
-// 검지 손가락 궤적 유지 시간: 5초 뒤 자연스럽게 소멸
 const TRAIL_LIFETIME_MS = 5000;
 
 const clientId =
@@ -48,23 +42,19 @@ let rawLandmarks = null;
 let smoothLandmarks = null;
 let lastHandSeenTime = 0;
 
-// 오프스크린 단일 그림자 레이어 & 파스텔 패브릭 벽지 타일
 let shadowLayer;
 let wallpaperTile;
 
-// 작은 창문 & 바깥 밤하늘 상태
 let windowStars = [];
 let shootingStar = null;
 let lastShootingStarTime = 0;
 
-// 조명 상태 & 3분 세션 타이머 (숫자 타이머는 화면에 표시하지 않음)
 let lampOn = false;
 let lampSessionStartTime = 0;
 let lampFadeStartTime = 0;
 let isLampFadingOut = false;
 let lampLightRatio = 0;
 
-// 모드 상태: 상대방 신호가 오면 함께 머무는 흐름으로 전환
 let appMode = "alone";
 let savedTrail = [];
 let friendTrail = [];
@@ -72,7 +62,6 @@ let fadingTrail = false;
 let trailAlpha = 0;
 let manualPointingActive = false;
 
-// 감성 입자 & 친구 손 상태
 let dustParticles = [];
 let sandParticles = [];
 let heartEffects = [];
@@ -82,7 +71,6 @@ let prevCenter = null;
 let lastHeartSpawnTime = 0;
 let lastVStarSpawnTime = 0;
 
-// 주먹 쥐기 & 온기 전달 인터랙션 상태
 let fistCharge = 0;
 let wasFistClosed = false;
 let manualFistHeld = false;
@@ -90,7 +78,6 @@ let warmthBridge = 0;
 let friendWarmthGlow = 0;
 let lastWarmthHandPos = null;
 
-// 상대방 손(원격 수신 시 실제 포즈 및 위치 반영)
 let friendHand = {
   x: 0,
   y: 0,
@@ -127,7 +114,6 @@ let mailboxHoverGlow = 0;
 let envelopeMenuOpen = false;
 let mailboxDrawerOpen = false;
 
-// 뽀짝 부엉이 & 오르골 사운드 엔진
 let healingAudio = null;
 
 // ==========================================
@@ -1066,8 +1052,8 @@ function initMediaPipeHands() {
   handsModel.setOptions({
     maxNumHands: 1,
     modelComplexity: 1,
-    minDetectionConfidence: 0.68,
-    minTrackingConfidence: 0.68,
+    minDetectionConfidence: 0.65,
+    minTrackingConfidence: 0.65,
   });
   handsModel.onResults((results) => {
     if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
@@ -1182,7 +1168,7 @@ function isHandFistClosed(hand) {
   const dMiddle = dist(wrist.x, wrist.y, pts[12].x, pts[12].y) / palmSize;
   const dRing = dist(wrist.x, wrist.y, pts[16].x, pts[16].y) / palmSize;
   const dPinky = dist(wrist.x, wrist.y, pts[20].x, pts[20].y) / palmSize;
-  return dIndex < 1.15 && dMiddle < 1.15 && dRing < 1.15 && dPinky < 1.22;
+  return dIndex < 1.18 && dMiddle < 1.18 && dRing < 1.18 && dPinky < 1.25;
 }
 
 function isVSignPose(hand) {
@@ -1198,11 +1184,11 @@ function isVSignPose(hand) {
   const dPinky = dist(wrist.x, wrist.y, pts[20].x, pts[20].y) / palmSize;
   const tipSpread = dist(pts[8].x, pts[8].y, pts[12].x, pts[12].y) / palmSize;
   return (
-    dIndex > 1.42 &&
-    dMiddle > 1.42 &&
-    dRing < 1.24 &&
-    dPinky < 1.26 &&
-    tipSpread > 0.34
+    dIndex > 1.35 &&
+    dMiddle > 1.35 &&
+    dRing < 1.3 &&
+    dPinky < 1.32 &&
+    tipSpread > 0.28
   );
 }
 
@@ -1218,16 +1204,16 @@ function isHalfHeartPose(hand) {
   const dRing = dist(wrist.x, wrist.y, pts[16].x, pts[16].y) / palmSize;
   const dPinky = dist(wrist.x, wrist.y, pts[20].x, pts[20].y) / palmSize;
   const fingersCurvedArch =
-    dIndex >= 0.88 &&
-    dIndex <= 1.44 &&
-    dMiddle >= 0.84 &&
-    dMiddle <= 1.4 &&
-    dRing >= 0.78 &&
-    dRing <= 1.36 &&
-    dPinky >= 0.72 &&
-    dPinky <= 1.32;
+    dIndex >= 0.72 &&
+    dIndex <= 1.56 &&
+    dMiddle >= 0.7 &&
+    dMiddle <= 1.52 &&
+    dRing >= 0.68 &&
+    dRing <= 1.48 &&
+    dPinky >= 0.65 &&
+    dPinky <= 1.45;
   const tipDist = dist(pts[8].x, pts[8].y, pts[12].x, pts[12].y) / palmSize;
-  return fingersCurvedArch && tipDist < 0.72;
+  return fingersCurvedArch && tipDist < 0.85;
 }
 
 function pruneExpiredTrail(trailArr, now = millis()) {
@@ -1443,6 +1429,11 @@ function broadcastHandState(hand, gestureName = null) {
   const wristPt = hand.points && hand.points[0] ? hand.points[0] : hand.center;
   const indexPt = hand.points && hand.points[8] ? hand.points[8] : hand.center;
 
+  const fistClosed = isHandFistClosed(hand);
+  const pointing = !fistClosed && isIndexPointing(hand);
+  const vSign = !fistClosed && !pointing && isVSignPose(hand);
+  const halfHeart = !fistClosed && !pointing && !vSign && isHalfHeartPose(hand);
+
   realtimeChannel.send({
     type: "broadcast",
     event: "hand_update",
@@ -1458,10 +1449,10 @@ function broadcastHandState(hand, gestureName = null) {
       scale: estimateHandScale(hand),
       lampOn: lampOn && !isLampFadingOut,
       fistCharge: fistCharge,
-      isFistClosed: isHandFistClosed(hand),
-      isPointing: isIndexPointing(hand),
-      isHalfHeart: isHalfHeartPose(hand),
-      isVSign: isVSignPose(hand),
+      isFistClosed: fistClosed,
+      isPointing: pointing,
+      isHalfHeart: halfHeart,
+      isVSign: vSign,
       gesture: gestureName,
     },
   });
@@ -1929,7 +1920,7 @@ function isIndexPointing(hand) {
   let dMiddle = dist(wrist.x, wrist.y, pts[12].x, pts[12].y) / palmSize;
   let dRing = dist(wrist.x, wrist.y, pts[16].x, pts[16].y) / palmSize;
   let dPinky = dist(wrist.x, wrist.y, pts[20].x, pts[20].y) / palmSize;
-  return dIndex > 1.48 && dMiddle < 1.28 && dRing < 1.28 && dPinky < 1.32;
+  return dIndex > 1.45 && dMiddle < 1.3 && dRing < 1.3 && dPinky < 1.35;
 }
 
 function getPointingTrailPos(hand) {
@@ -2375,9 +2366,6 @@ function drawFistWarmth(center, palmSize, charge, ratio) {
   pop();
 }
 
-// ==========================================
-// 7-B. 하트 & 브이 별 이펙트
-// ==========================================
 function drawHeartShape(x, y, size) {
   beginShape();
   vertex(x, y + size * 0.35);
