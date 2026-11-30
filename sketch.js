@@ -3,9 +3,9 @@
 // ==========================================
 const REALTIME_CONFIG = {
   enabled: true,
-  supabaseUrl: "https://hxvxpkhlrxvushlvtrzy.supabase.co", // 예: "https://xxxxxxxxxxxx.supabase.co"
-  supabaseAnonKey: "sb_publishable__E6m0WuH1V5XjfOKAhjhMQ_PZZZT_io", // 예: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
-  sendIntervalMs: 60, // 약 16fps 전송 (무료 한도 절약용)
+  supabaseUrl: "https://hxvxpkhlrxvushlvtrzy.supabase.co",
+  supabaseAnonKey: "sb_publishable_E6m0WuH1V5XjfOKAhjhMQ_PZZZT_io",
+  sendIntervalMs: 50, // 약 20fps 전송 (동시 그림자 반응성 향상)
 };
 
 // 매번 초대 링크를 보내지 않고 함께 머무는 고정 방 기본값
@@ -27,6 +27,7 @@ let peerConnected = false;
 let peerLampLit = false;
 let lastPeerSeenTime = 0;
 let lastBroadcastTime = 0;
+let lastTrailBroadcastTime = 0;
 
 // ==========================================
 // 2. 카메라 & 손 관절 상태 (조명 상태와 연동)
@@ -36,7 +37,6 @@ let cameraStream = null;
 let handsModel = null;
 let cameraEnabled = false;
 let isProcessingFrame = false;
-
 let rawLandmarks = null;
 let smoothLandmarks = null;
 let lastHandSeenTime = 0;
@@ -55,6 +55,7 @@ let lampLightRatio = 0;
 // 모드 상태: 상대방 신호가 오면 함께 머무는 흐름으로 전환
 let appMode = "alone";
 let savedTrail = [];
+let friendTrail = [];
 let fadingTrail = false;
 let trailAlpha = 0;
 let manualPointingActive = false;
@@ -79,10 +80,16 @@ let friendHand = {
   y: 0,
   targetX: 0,
   targetY: 0,
+  tilt: Math.PI,
+  targetTilt: Math.PI,
+  scale: 1.42,
+  targetScale: 1.42,
   t: 0,
   hasRemote: false,
   fistCharge: 0,
+  isPointing: false,
 };
+
 let overlapPulse = 0;
 let overlapHold = 0;
 let wasOverlapping = false;
@@ -137,11 +144,9 @@ class HealingAmbientAudio {
     if (this.initialized) return;
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     if (!AudioCtx) return;
-
     this.ctx = new AudioCtx();
     this.masterGain = this.ctx.createGain();
     this.masterGain.gain.value = 0.0001;
-
     this.owlBusGain = this.ctx.createGain();
     this.owlBusGain.gain.value = 0.9;
 
@@ -170,7 +175,6 @@ class HealingAmbientAudio {
 
   playMusicBoxNote(freq, startTime, duration = 0.9, vol = 0.032) {
     if (!this.ctx || !this.masterGain) return;
-
     const osc = this.ctx.createOscillator();
     const bell = this.ctx.createOscillator();
     const noteGain = this.ctx.createGain();
@@ -202,26 +206,23 @@ class HealingAmbientAudio {
   scheduleNextMelodyNote() {
     this.clearMelodyTimer();
     if (!this.active) return;
-
     const pattern = [
       523.25, 659.25, 783.99, 659.25, 587.33, 698.46, 880.0, 698.46, 523.25,
       659.25, 783.99, 987.77, 783.99, 659.25, 587.33, 523.25,
     ];
-
     const delayMs = 680;
     this.melodyTimer = setTimeout(() => {
       if (this.active && this.ctx && this.ctx.state === "running") {
         const freq = pattern[this.melodyStep % pattern.length];
         this.playMusicBoxNote(freq, this.ctx.currentTime + 0.02, 1.05, 0.03);
         this.melodyStep++;
+        this.scheduleNextMelodyNote();
       }
-      this.scheduleNextMelodyNote();
     }, delayMs);
   }
 
   triggerCuteOwlHoot(startTime, pitchHz, duration, volume = 0.068) {
     if (!this.ctx || !this.owlBusGain) return;
-
     const osc = this.ctx.createOscillator();
     const filter = this.ctx.createBiquadFilter();
     const g = this.ctx.createGain();
@@ -253,7 +254,6 @@ class HealingAmbientAudio {
     if (!this.active || !this.ctx || this.ctx.state !== "running") return;
     const now = this.ctx.currentTime + 0.04;
     const base = random(560, 660);
-
     this.triggerCuteOwlHoot(now, base, 0.2, 0.062);
     this.triggerCuteOwlHoot(now + 0.25, base * 1.18, 0.24, 0.072);
   }
@@ -261,7 +261,6 @@ class HealingAmbientAudio {
   scheduleNextOwlCall() {
     this.clearOwlTimer();
     if (!this.active) return;
-
     const delayMs = floor(random(3600, 6200));
     this.owlTimer = setTimeout(() => {
       if (this.active) {
@@ -300,10 +299,8 @@ class HealingAmbientAudio {
       now,
     );
     this.masterGain.gain.exponentialRampToValueAtTime(0.24, now + durationSec);
-
     this.playMusicBoxNote(523.25, now + 0.08, 1.1, 0.034);
     this.scheduleNextMelodyNote();
-
     this.clearOwlTimer();
     this.owlTimer = setTimeout(() => {
       if (this.active) {
@@ -343,7 +340,7 @@ function resolveRoomId() {
   return room;
 }
 
-// 기존 상단 상시 바는 숨기고, 편지 봉투 클릭 시에만 [안부 남기기 / 저장하기 / 재생하기] 표시
+// 기존 상단 상시 바는 숨기고, 편지 봉투 클릭 시에만 [안부 남기기/저장하기/재생하기] 표시
 function syncEnvelopeAndStatusUi() {
   const hiddenTopLabels = [
     "혼자",
@@ -355,7 +352,6 @@ function syncEnvelopeAndStatusUi() {
     "재생하기",
   ];
   const allEls = document.querySelectorAll("div, span, p, button, nav, header");
-
   allEls.forEach((el) => {
     if (
       el.id === "canvas-container" ||
@@ -364,10 +360,8 @@ function syncEnvelopeAndStatusUi() {
     ) {
       return;
     }
-
     const rect = el.getBoundingClientRect();
     const txt = (el.textContent || "").trim();
-
     if (
       el.children.length === 0 &&
       hiddenTopLabels.includes(txt) &&
@@ -376,7 +370,6 @@ function syncEnvelopeAndStatusUi() {
       el.style.display = "none";
       return;
     }
-
     if (
       rect.top >= 0 &&
       rect.top < 110 &&
@@ -391,7 +384,6 @@ function syncEnvelopeAndStatusUi() {
         el.style.display = "none";
       }
     }
-
     if (
       el.children.length === 0 &&
       (txt === "alone" || txt === "together") &&
@@ -544,8 +536,10 @@ function buildPastelFabricTile() {
 function setup() {
   let cnv = createCanvas(windowWidth, windowHeight);
   cnv.parent("canvas-container");
+
   healingAudio = new HealingAmbientAudio();
   wallpaperTile = buildPastelFabricTile();
+
   syncEnvelopeAndStatusUi();
   setTimeout(syncEnvelopeAndStatusUi, 180);
 
@@ -609,7 +603,6 @@ function beginGentleLampFadeOut(
 ) {
   if (!lampOn) return;
   if (isLampFadingOut) return;
-
   isLampFadingOut = true;
   lampFadeStartTime = millis();
   if (healingAudio) {
@@ -627,8 +620,7 @@ function completeLampOff() {
   warmthBridge = 0;
   friendWarmthGlow = 0;
   syncCameraWithLamp(false);
-
-  if (savedTrail.length > 0) {
+  if (savedTrail.length > 0 || friendTrail.length > 0) {
     fadingTrail = true;
     trailAlpha = 180;
   }
@@ -638,15 +630,13 @@ async function turnLampOn(options = { broadcast: true }) {
   lampOn = true;
   fadingTrail = false;
   savedTrail = [];
+  friendTrail = [];
   resetLampSessionTimer();
   setWhisper("lit");
-
   if (healingAudio) {
     healingAudio.fadeIn(1.6);
   }
-
   await syncCameraWithLamp(true);
-
   if (options && options.broadcast) {
     broadcastLampLit();
   }
@@ -665,7 +655,6 @@ function updateLampThreeMinuteCycle() {
   }
 
   const now = millis();
-
   if (!isLampFadingOut && now - lampSessionStartTime >= LAMP_DURATION_MS) {
     beginGentleLampFadeOut(LAMP_FADE_OUT_MS, "3m faded");
   }
@@ -681,7 +670,6 @@ function updateLampThreeMinuteCycle() {
         ? 2 * progress * progress
         : 1 - pow(-2 * progress + 2, 2) / 2;
     lampLightRatio = 1 - eased;
-
     if (progress >= 1) {
       completeLampOff();
     }
@@ -713,19 +701,16 @@ function initMediaPipeHands() {
   document.body.appendChild(videoEl);
 
   if (typeof Hands === "undefined") return;
-
   handsModel = new Hands({
     locateFile: (file) =>
       `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`,
   });
-
   handsModel.setOptions({
     maxNumHands: 1,
     modelComplexity: 1,
     minDetectionConfidence: 0.58,
     minTrackingConfidence: 0.58,
   });
-
   handsModel.onResults((results) => {
     if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
       rawLandmarks = results.multiHandLandmarks[0];
@@ -741,12 +726,10 @@ function initMediaPipeHands() {
 async function startRearCamera() {
   if (!cameraEnabled) return;
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-    setWhisper("no camera · touch fallback");
+    setWhisper("no camera touch fallback");
     return;
   }
-
   stopCameraStream();
-
   try {
     const stream = await navigator.mediaDevices.getUserMedia({
       video: {
@@ -763,10 +746,10 @@ async function startRearCamera() {
     cameraStream = stream;
     videoEl.srcObject = stream;
     await videoEl.play();
-    setWhisper(`rear cam · ${roomId}`);
+    setWhisper(`rear cam ${roomId}`);
   } catch (err) {
     cameraEnabled = false;
-    setWhisper("cam blocked · touch/mouse");
+    setWhisper("cam blocked touch/mouse");
   }
 }
 
@@ -810,6 +793,44 @@ function triggerPeerEntryReplayIfNeeded() {
   }
 }
 
+function estimateHandScale(hand) {
+  if (!hand || !hand.points || hand.points.length < 10) return 1.42;
+  const palmDist = dist(
+    hand.points[0].x,
+    hand.points[0].y,
+    hand.points[9].x,
+    hand.points[9].y,
+  );
+  return constrain(palmDist / 48, 1.15, 2.1);
+}
+
+function estimateHandTilt(hand) {
+  if (!hand || !hand.points || !hand.points[0] || !hand.points[9]) return 0;
+  const dx = hand.points[9].x - hand.points[0].x;
+  const dy = hand.points[9].y - hand.points[0].y;
+  return atan2(dy, dx) + HALF_PI;
+}
+
+function applyRemoteEffect(effectType, ex, ey, count = 6, ratio = 1) {
+  if (effectType === "sand") {
+    spawnSandCluster(ex, ey, count, ratio);
+  } else if (effectType === "heart") {
+    spawnHeartLightEffect(ex, ey, ratio);
+  } else if (effectType === "bird") {
+    spawnBirdLightEffect(ex, ey, ratio);
+  } else if (effectType === "spark") {
+    middleFingerFlickerUntil = millis() + 500;
+    spawnMiddleFingerSparks(ex, ey);
+  } else if (effectType === "trail") {
+    friendTrail.push({
+      x: ex,
+      y: ey,
+      spread: random(3, 11),
+    });
+    if (friendTrail.length > 95) friendTrail.shift();
+  }
+}
+
 function initRealtimeRoom() {
   if (
     !REALTIME_CONFIG.enabled ||
@@ -847,40 +868,66 @@ function initRealtimeRoom() {
         friendHand.targetX = constrain(payload.nx, 0, 1) * width;
         friendHand.targetY = constrain(payload.ny, 0, 1) * height;
       }
-
+      if (typeof payload.tilt === "number") {
+        friendHand.targetTilt = payload.tilt;
+      }
+      if (typeof payload.scale === "number") {
+        friendHand.targetScale = constrain(payload.scale, 1.0, 2.2);
+      }
       if (typeof payload.fistCharge === "number") {
         friendHand.fistCharge = constrain(payload.fistCharge, 0, 1);
         friendWarmthGlow = max(friendWarmthGlow, friendHand.fistCharge * 0.75);
       }
+      friendHand.isPointing = Boolean(payload.isPointing);
+
+      const fx = friendHand.targetX;
+      const fy = friendHand.targetY;
+      const efRatio = max(0.35, lampLightRatio || 1);
 
       if (payload.gesture === "wave") {
-        spawnSandCluster(friendHand.targetX, friendHand.targetY, 5, 1);
+        spawnSandCluster(fx, fy, 5, efRatio);
         setWhisper("friend waved");
       } else if (payload.gesture === "overlap") {
         overlapPulse = max(overlapPulse, 0.9);
       } else if (payload.gesture === "fist_release") {
-        spawnSandCluster(friendHand.targetX, friendHand.targetY, 10, 1);
+        spawnSandCluster(fx, fy, 10, efRatio);
         friendWarmthGlow = max(friendWarmthGlow, 0.85);
         overlapPulse = max(overlapPulse, 0.65);
         setWhisper("friend opened palm");
       } else if (payload.gesture === "warmth_share") {
         friendWarmthGlow = 1.0;
-        spawnSandCluster(friendHand.targetX, friendHand.targetY, 6, 1);
+        spawnSandCluster(fx, fy, 6, efRatio);
         setWhisper("warmth shared");
       } else if (payload.gesture === "joint_heart") {
-        spawnHeartLightEffect(friendHand.targetX, friendHand.targetY, 1);
+        spawnHeartLightEffect(fx, fy, efRatio);
         setWhisper("heart shadow");
       } else if (payload.gesture === "joint_bird") {
-        spawnBirdLightEffect(friendHand.targetX, friendHand.targetY, 1);
+        spawnBirdLightEffect(fx, fy, efRatio);
         setWhisper("wing shadow");
       } else if (payload.gesture === "middle_spark") {
         middleFingerFlickerUntil = millis() + 500;
-        spawnMiddleFingerSparks(friendHand.targetX, friendHand.targetY);
+        spawnMiddleFingerSparks(fx, fy);
       }
 
       if (wasDisconnected) {
         triggerPeerEntryReplayIfNeeded();
       }
+    })
+    .on("broadcast", { event: "effect_trigger" }, ({ payload }) => {
+      if (!payload || payload.sender === clientId) return;
+      peerConnected = true;
+      appMode = "together";
+      lastPeerSeenTime = millis();
+      const ex = constrain(payload.nx ?? 0.5, 0, 1) * width;
+      const ey = constrain(payload.ny ?? 0.5, 0, 1) * height;
+      const efRatio = max(0.35, lampLightRatio || 1);
+      applyRemoteEffect(
+        payload.effectType,
+        ex,
+        ey,
+        payload.count || 6,
+        efRatio,
+      );
     })
     .on("broadcast", { event: "lamp_sync" }, ({ payload }) => {
       if (!payload || payload.sender === clientId) return;
@@ -893,11 +940,9 @@ function initRealtimeRoom() {
       if (lampOn && (wasDisconnected || payload.lampOn)) {
         resetLampSessionTimer();
       }
-
       if (wasDisconnected) {
         triggerPeerEntryReplayIfNeeded();
       }
-
       if (payload.lampOn) {
         setWhisper("friend lit lamp");
       }
@@ -907,14 +952,14 @@ function initRealtimeRoom() {
       if (Array.isArray(payload.clip) && payload.clip.length > 0) {
         recordedClip = payload.clip;
         saveNodClipToStorage(recordedClip);
+        setUnreadNodState(true);
+        autoReplayedForPeer = false;
+        setWhisper("new nod arrived");
       }
-      setUnreadNodState(true);
-      autoReplayedForPeer = false;
-      setWhisper("new nod arrived");
     })
     .subscribe((status) => {
       if (status === "SUBSCRIBED") {
-        setWhisper(`room · ${roomId}`);
+        setWhisper(`room ${roomId}`);
       }
     });
 }
@@ -937,9 +982,34 @@ function broadcastHandState(hand, gestureName = null) {
       sender: clientId,
       nx: constrain(hand.center.x / max(1, width), 0, 1),
       ny: constrain(hand.center.y / max(1, height), 0, 1),
+      tilt: estimateHandTilt(hand),
+      scale: estimateHandScale(hand),
       lampOn: lampOn && !isLampFadingOut,
       fistCharge: fistCharge,
+      isPointing: isIndexPointing(hand),
       gesture: gestureName,
+    },
+  });
+}
+
+function broadcastEffect(effectType, x, y, count = 6, throttleMs = 0) {
+  if (!realtimeChannel) return;
+  const now = millis();
+  if (throttleMs > 0 && now - lastTrailBroadcastTime < throttleMs) {
+    return;
+  }
+  if (throttleMs > 0) {
+    lastTrailBroadcastTime = now;
+  }
+  realtimeChannel.send({
+    type: "broadcast",
+    event: "effect_trigger",
+    payload: {
+      sender: clientId,
+      effectType,
+      nx: constrain(x / max(1, width), 0, 1),
+      ny: constrain(y / max(1, height), 0, 1),
+      count,
     },
   });
 }
@@ -969,7 +1039,7 @@ function broadcastNodSaved(clip) {
 }
 
 // ==========================================
-// 6. 안부 녹화 · 저장 · 재생 함수
+// 6. 안부 녹화·저장·재생 함수
 // ==========================================
 function loadSavedNodClip() {
   try {
@@ -1016,15 +1086,8 @@ function recordNodEffect(effectType, x, y, count = 4) {
 // [안부 남기기] 버튼: 녹화 시작 (버튼 바는 계속 유지)
 function startRecordingNod() {
   if (!lampOn) {
-    lampOn = true;
-    fadingTrail = false;
-    savedTrail = [];
-    resetLampSessionTimer();
-    if (healingAudio) healingAudio.fadeIn(1.6);
-    syncCameraWithLamp(true);
-    broadcastLampLit();
+    turnLampOn({ broadcast: true });
   }
-
   envelopeMenuOpen = true;
   isRecordingNod = true;
   isReplayingNod = false;
@@ -1052,24 +1115,23 @@ function saveRecordedNod() {
 
 function captureNodFrame(hand, didWave) {
   if (!isRecordingNod) return;
-
   let nx = 0.5;
   let ny = 0.5;
   let tilt = 0;
+  let handScale = 1.45;
 
   if (hand && hand.center) {
     nx = constrain(hand.center.x / max(1, width), 0, 1);
     ny = constrain(hand.center.y / max(1, height), 0, 1);
-    if (hand.points && hand.points[0] && hand.points[9]) {
-      let dx = hand.points[9].x - hand.points[0].x;
-      let dy = hand.points[9].y - hand.points[0].y;
-      tilt = atan2(dy, dx) + HALF_PI;
-    }
+    tilt = estimateHandTilt(hand);
+    handScale = estimateHandScale(hand);
   } else if (mouseX > 0 && mouseY > 0) {
     nx = constrain(mouseX / max(1, width), 0, 1);
     ny = constrain(mouseY / max(1, height), 0, 1);
   }
 
+  const pointing = Boolean(hand && isIndexPointing(hand));
+  const trailPos = pointing ? getPointingTrailPos(hand) : null;
   const effectsSnapshot = pendingNodEffects.slice();
   pendingNodEffects = [];
 
@@ -1077,8 +1139,11 @@ function captureNodFrame(hand, didWave) {
     nx,
     ny,
     tilt,
+    scale: handScale,
     wave: Boolean(didWave),
-    pointing: Boolean(hand && isIndexPointing(hand)),
+    pointing,
+    trailNx: trailPos ? constrain(trailPos.x / max(1, width), 0, 1) : nx,
+    trailNy: trailPos ? constrain(trailPos.y / max(1, height), 0, 1) : ny,
     fistCharge: fistCharge,
     effects: effectsSnapshot,
   });
@@ -1086,7 +1151,6 @@ function captureNodFrame(hand, didWave) {
   if (draftClip.length === 1 || draftClip.length % 10 === 0) {
     syncEnvelopeAndStatusUi();
   }
-
   if (draftClip.length >= MAX_RECORD_FRAMES) {
     saveRecordedNod();
   }
@@ -1099,17 +1163,9 @@ function playSavedNod() {
     setWhisper("no saved nod");
     return;
   }
-
   if (!lampOn) {
-    lampOn = true;
-    fadingTrail = false;
-    savedTrail = [];
-    resetLampSessionTimer();
-    if (healingAudio) healingAudio.fadeIn(1.6);
-    syncCameraWithLamp(true);
-    broadcastLampLit();
+    turnLampOn({ broadcast: true });
   }
-
   recordedClip = clip;
   isRecordingNod = false;
   isReplayingNod = true;
@@ -1123,58 +1179,54 @@ function playSavedNod() {
 
 function triggerReplayFrameEffects(frame, px, py, ratio) {
   if (frame.wave) {
-    spawnSandCluster(px, py, 4, ratio);
+    spawnSandCluster(px, py, 5, ratio);
   }
   if (frame.pointing) {
-    spawnSandCluster(px, py, 2, ratio);
+    const tx = (frame.trailNx ?? frame.nx) * width;
+    const ty = (frame.trailNy ?? frame.ny) * height;
+    spawnSandCluster(tx, ty, 3, ratio);
   }
   if (Array.isArray(frame.effects)) {
     for (const ef of frame.effects) {
       const ex = ef.nx * width;
       const ey = ef.ny * height;
-      if (ef.type === "sand") {
-        spawnSandCluster(ex, ey, ef.count || 6, ratio);
-      } else if (ef.type === "heart") {
-        spawnHeartLightEffect(ex, ey, ratio);
-      } else if (ef.type === "bird") {
-        spawnBirdLightEffect(ex, ey, ratio);
-      } else if (ef.type === "spark") {
-        spawnMiddleFingerSparks(ex, ey);
-      }
+      applyRemoteEffect(ef.type, ex, ey, ef.count || 6, ratio);
     }
   }
 }
 
 function updateReplayNod(ratio) {
   if (!isReplayingNod) return;
-  const playRatio = max(0.75, ratio);
+  const playRatio = max(0.8, ratio);
   if (!recordedClip || recordedClip.length === 0) {
     isReplayingNod = false;
     return;
   }
-
   const frame = recordedClip[replayIndex];
   const px = frame.nx * width;
   const py = frame.ny * height;
+  const clipScale = frame.scale || 1.45;
   const pts = buildFallbackHand(
     px,
     py,
     frame.tilt || 0,
     (frame.fistCharge || 0) > 0.35,
+    clipScale,
   );
   const center = p5.Vector.lerp(pts[0], pts[9], 0.52);
-
-  renderTrueHandShadow({ points: pts, center: center }, 0.78 * playRatio, true);
+  renderTrueHandShadow({ points: pts, center: center }, 0.85 * playRatio, true);
 
   if (frame.pointing && frameCount % 2 === 0) {
+    const tx = (frame.trailNx ?? frame.nx) * width;
+    const ty = (frame.trailNy ?? frame.ny) * height;
     savedTrail.push({
-      x: px,
-      y: py,
+      x: tx,
+      y: ty,
       spread: random(4, 14),
     });
     if (savedTrail.length > 70) savedTrail.shift();
   }
-  drawSandTrail(savedTrail, 175 * playRatio);
+  drawSandTrail(savedTrail, 195 * playRatio);
 
   if (millis() - lastReplayFrameTime >= 33) {
     lastReplayFrameTime = millis();
@@ -1197,12 +1249,10 @@ function isMiddleFingerEasterEgg(hand) {
   const pts = hand.points;
   const wrist = pts[0];
   const palmSize = max(1, dist(wrist.x, wrist.y, pts[9].x, pts[9].y));
-
   const dIndex = dist(wrist.x, wrist.y, pts[8].x, pts[8].y) / palmSize;
   const dMiddle = dist(wrist.x, wrist.y, pts[12].x, pts[12].y) / palmSize;
   const dRing = dist(wrist.x, wrist.y, pts[16].x, pts[16].y) / palmSize;
   const dPinky = dist(wrist.x, wrist.y, pts[20].x, pts[20].y) / palmSize;
-
   return dMiddle > 1.52 && dIndex < 1.24 && dRing < 1.24 && dPinky < 1.28;
 }
 
@@ -1279,8 +1329,18 @@ function updateJointAndEasterEffects(hand, ratio) {
     }
   }
 
-  if (lampOn && ratio > 0 && hand && hand.center) {
-    const threshold = min(width, height) * 0.14;
+  // 상대방이 실제로 접속해 함께 있을 때만 합작 하트·새 이펙트 발생
+  const canTriggerJointEffect =
+    lampOn &&
+    ratio > 0 &&
+    appMode === "together" &&
+    peerConnected &&
+    friendHand.hasRemote &&
+    hand &&
+    hand.center;
+
+  if (canTriggerJointEffect) {
+    const threshold = min(width, height) * 0.16;
     const dHands = dist(
       hand.center.x,
       hand.center.y,
@@ -1290,18 +1350,18 @@ function updateJointAndEasterEffects(hand, ratio) {
     const mx = (hand.center.x + friendHand.x) * 0.5;
     const my = (hand.center.y + friendHand.y) * 0.5;
 
-    if (dHands < threshold * 0.85 && millis() - lastHeartEffectTime > 2800) {
+    if (dHands < threshold * 0.9 && millis() - lastHeartEffectTime > 2800) {
       lastHeartEffectTime = millis();
       spawnHeartLightEffect(mx, my, ratio);
       recordNodEffect("heart", mx, my, 1);
       broadcastHandState(hand, "joint_heart");
     }
 
-    if (dHands < threshold * 1.25) {
+    if (dHands < threshold * 1.35) {
       const spanY = abs(hand.center.y - friendHand.y);
       if (
         prevWingSpanY !== null &&
-        abs(spanY - prevWingSpanY) > 16 &&
+        abs(spanY - prevWingSpanY) > 14 &&
         millis() - lastBirdEffectTime > 1800
       ) {
         lastBirdEffectTime = millis();
@@ -1324,7 +1384,6 @@ function updateJointAndEasterEffects(hand, ratio) {
       jointLightEffects.splice(i, 1);
       continue;
     }
-
     push();
     if (ef.kind === "heart") {
       const pulse = 1 + 0.07 * sin(frameCount * 0.22);
@@ -1333,7 +1392,6 @@ function updateJointAndEasterEffects(hand, ratio) {
       strokeWeight(1.8);
       const r = (1 - ef.life) * 165 + 18;
       ellipse(ef.x, ef.y, r, r);
-
       noStroke();
       for (let hn of ef.heartNodes) {
         const tw = 0.65 + 0.35 * sin(frameCount * 0.14 + hn.phase);
@@ -1346,7 +1404,6 @@ function updateJointAndEasterEffects(hand, ratio) {
       fill(228, 238, 255, ef.life * 45 * ef.ratio);
       ellipse(ef.x - 45, ef.y + flap * 0.35, 95, 28);
       ellipse(ef.x + 45, ef.y + flap * 0.35, 95, 28);
-
       stroke(228, 238, 255, ef.life * 200 * ef.ratio);
       strokeWeight(1.8);
       for (let f of ef.feathers) {
@@ -1378,16 +1435,17 @@ function updateJointAndEasterEffects(hand, ratio) {
 }
 
 // ==========================================
-// 7. 메인 렌더링 루프 (3분 자동 소등 · 타이머 미표시 · 하단 alone/together)
+// 7. 메인 렌더링 루프 (3분 자동 소등·타이머 미표시 하단 alone/together)
 // ==========================================
 function draw() {
   background(7, 11, 20);
 
-  if (peerConnected && millis() - lastPeerSeenTime > 6000) {
+  if (peerConnected && millis() - lastPeerSeenTime > 12000) {
     peerConnected = false;
     peerLampLit = false;
     appMode = "alone";
     friendHand.fistCharge = 0;
+    friendHand.hasRemote = false;
   } else if (peerConnected) {
     appMode = "together";
     triggerPeerEntryReplayIfNeeded();
@@ -1455,6 +1513,7 @@ function draw() {
         spread: random(3, 11),
       });
       if (savedTrail.length > 95) savedTrail.shift();
+      broadcastEffect("trail", trailPos.x, trailPos.y, 1, 70);
     }
   }
 
@@ -1468,6 +1527,13 @@ function draw() {
       savedTrail = [];
       setWhisper("faded");
     }
+  }
+
+  if (lampOn && friendTrail.length > 0) {
+    drawSandTrail(friendTrail, 195 * max(0.2, ratio));
+    if (frameCount % 3 === 0) friendTrail.shift();
+  } else if (!lampOn && friendTrail.length > 0) {
+    friendTrail = [];
   }
 
   updateJointAndEasterEffects(hand, ratio);
@@ -1495,7 +1561,6 @@ function isIndexPointing(hand) {
   if (!hand.isWebcam) {
     return manualPointingActive;
   }
-
   let pts = hand.points;
   let wrist = pts[0];
   let palmSize = max(1, dist(wrist.x, wrist.y, pts[9].x, pts[9].y));
@@ -1503,7 +1568,6 @@ function isIndexPointing(hand) {
   let dMiddle = dist(wrist.x, wrist.y, pts[12].x, pts[12].y) / palmSize;
   let dRing = dist(wrist.x, wrist.y, pts[16].x, pts[16].y) / palmSize;
   let dPinky = dist(wrist.x, wrist.y, pts[20].x, pts[20].y) / palmSize;
-
   return dIndex > 1.48 && dMiddle < 1.28 && dRing < 1.28 && dPinky < 1.32;
 }
 
@@ -1529,7 +1593,6 @@ function getSmoothHandData() {
       let y = lm.y * height;
       return createVector(x, y);
     });
-
     if (!smoothLandmarks || smoothLandmarks.length !== mapped.length) {
       smoothLandmarks = mapped.map((v) => v.copy());
     } else {
@@ -1537,13 +1600,11 @@ function getSmoothHandData() {
         smoothLandmarks[i].lerp(mapped[i], 0.55);
       }
     }
-
     let center = p5.Vector.lerp(smoothLandmarks[0], smoothLandmarks[9], 0.52);
     return { points: smoothLandmarks, center: center, isWebcam: true };
   }
 
   smoothLandmarks = null;
-
   if (
     lampOn &&
     mouseX > 0 &&
@@ -1557,7 +1618,7 @@ function getSmoothHandData() {
     let vx = mouseX - (prevCenter ? prevCenter.x : mouseX);
     let vy = mouseY - (prevCenter ? prevCenter.y : mouseY);
     let tilt = constrain(vx * 0.012 + vy * 0.004, -0.35, 0.35);
-    let pts = buildFallbackHand(mouseX, mouseY, tilt, manualFistHeld);
+    let pts = buildFallbackHand(mouseX, mouseY, tilt, manualFistHeld, 1.45);
     let center = p5.Vector.lerp(pts[0], pts[9], 0.52);
     return { points: pts, center: center, isWebcam: false };
   }
@@ -1565,11 +1626,15 @@ function getSmoothHandData() {
   return null;
 }
 
-function buildFallbackHand(cx, cy, tilt, isFist = false) {
+function buildFallbackHand(cx, cy, tilt, isFist = false, handScale = 1.45) {
   let pts = new Array(21);
+  const s = handScale;
+
   function rot(dx, dy) {
-    let rx = dx * cos(tilt) - dy * sin(tilt);
-    let ry = dx * sin(tilt) + dy * cos(tilt);
+    const sx = dx * s;
+    const sy = dy * s;
+    let rx = sx * cos(tilt) - sy * sin(tilt);
+    let ry = sx * sin(tilt) + sy * cos(tilt);
     return createVector(cx + rx, cy + ry);
   }
 
@@ -1605,9 +1670,8 @@ function buildFallbackHand(cx, cy, tilt, isFist = false) {
 function renderTrueHandShadow(hand, alphaScale, withRimLight) {
   if (alphaScale <= 0) return;
   let pts = hand.points;
-
   let handScale = dist(pts[0].x, pts[0].y, pts[9].x, pts[9].y);
-  handScale = constrain(handScale, 45, 240);
+  handScale = constrain(handScale, 60, 260);
 
   shadowLayer.clear();
   shadowLayer.push();
@@ -1653,7 +1717,6 @@ function renderTrueHandShadow(hand, alphaScale, withRimLight) {
     let chain = chains[cIdx];
     let rStart = cIdx === 0 ? handScale * 0.23 : handScale * 0.17;
     let rEnd = cIdx === 0 ? handScale * 0.13 : handScale * 0.095;
-
     for (let i = 0; i < chain.length - 1; i++) {
       let a = pts[chain[i]];
       let b = pts[chain[i + 1]];
@@ -1662,17 +1725,17 @@ function renderTrueHandShadow(hand, alphaScale, withRimLight) {
       drawSmoothBone(shadowLayer, a, b, w1, w2);
     }
   }
+
   shadowLayer.pop();
 
   let blurPx = withRimLight ? 15 : 20;
-
   push();
   if (withRimLight) {
     drawingContext.shadowColor = `rgba(246, 231, 193, ${0.22 * alphaScale})`;
     drawingContext.shadowBlur = 18;
   }
   drawingContext.filter = `blur(${blurPx}px)`;
-  tint(255, (withRimLight ? 215 : 145) * alphaScale);
+  tint(255, (withRimLight ? 215 : 165) * alphaScale);
   image(shadowLayer, 0, 0);
   drawingContext.filter = "none";
   drawingContext.shadowBlur = 0;
@@ -1683,10 +1746,8 @@ function renderTrueHandShadow(hand, alphaScale, withRimLight) {
 function drawSmoothBone(pg, p1, p2, w1, w2) {
   let d = dist(p1.x, p1.y, p2.x, p2.y);
   if (d < 0.5) return;
-
   let nx = -(p2.y - p1.y) / d;
   let ny = (p2.x - p1.x) / d;
-
   pg.noStroke();
   pg.quad(
     p1.x + nx * w1 * 0.5,
@@ -1707,10 +1768,8 @@ function computeConvexHull(points) {
     .slice()
     .sort((a, b) => (a.x === b.x ? a.y - b.y : a.x - b.x));
   if (pts.length <= 2) return pts;
-
   const cross = (o, a, b) =>
     (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
-
   let lower = [];
   for (let p of pts) {
     while (
@@ -1721,7 +1780,6 @@ function computeConvexHull(points) {
     }
     lower.push(p);
   }
-
   let upper = [];
   for (let i = pts.length - 1; i >= 0; i--) {
     let p = pts[i];
@@ -1733,7 +1791,6 @@ function computeConvexHull(points) {
     }
     upper.push(p);
   }
-
   upper.pop();
   lower.pop();
   return lower.concat(upper);
@@ -1741,24 +1798,28 @@ function computeConvexHull(points) {
 
 function updateFriendShadow(ratio) {
   friendHand.t += 0.012;
-
-  if (friendHand.hasRemote && millis() - lastPeerSeenTime < 6000) {
-    friendHand.x = lerp(friendHand.x, friendHand.targetX, 0.22);
-    friendHand.y = lerp(friendHand.y, friendHand.targetY, 0.22);
+  if (friendHand.hasRemote && millis() - lastPeerSeenTime < 12000) {
+    friendHand.x = lerp(friendHand.x, friendHand.targetX, 0.28);
+    friendHand.y = lerp(friendHand.y, friendHand.targetY, 0.28);
+    friendHand.tilt = lerp(friendHand.tilt, friendHand.targetTilt, 0.25);
+    friendHand.scale = lerp(friendHand.scale, friendHand.targetScale, 0.2);
   } else {
     friendHand.hasRemote = false;
     friendHand.x = width / 2 + cos(friendHand.t) * 60;
     friendHand.y = height / 2 + sin(friendHand.t * 0.85) * 42;
+    friendHand.tilt = PI + sin(friendHand.t * 0.7) * 0.2;
+    friendHand.scale = 1.45;
   }
 
   let fPts = buildFallbackHand(
     friendHand.x,
     friendHand.y,
-    PI + sin(friendHand.t * 0.7) * 0.2,
+    friendHand.hasRemote ? friendHand.tilt : PI + sin(friendHand.t * 0.7) * 0.2,
     friendHand.fistCharge > 0.35,
+    friendHand.scale,
   );
   let fCenter = p5.Vector.lerp(fPts[0], fPts[9], 0.5);
-  renderTrueHandShadow({ points: fPts, center: fCenter }, 0.65 * ratio, false);
+  renderTrueHandShadow({ points: fPts, center: fCenter }, 0.78 * ratio, true);
 
   if (friendWarmthGlow > 0.02 && ratio > 0) {
     push();
@@ -1791,7 +1852,6 @@ function updateFriendShadow(ratio) {
 
 function drawWarmthBridge(ratio) {
   if (ratio <= 0 || warmthBridge <= 0.02 || !lastWarmthHandPos) return;
-
   push();
   const ctx = drawingContext;
   const ax = lastWarmthHandPos.x;
@@ -1801,7 +1861,6 @@ function drawWarmthBridge(ratio) {
   const mx = (ax + bx) * 0.5;
   const my = (ay + by) * 0.5;
   const span = max(40, dist(ax, ay, bx, by));
-
   const bridgeR = span * 0.65 + min(width, height) * 0.1;
   const grad = ctx.createRadialGradient(mx, my, 6, mx, my, bridgeR);
   grad.addColorStop(0, `rgba(255, 245, 214, ${0.25 * warmthBridge * ratio})`);
@@ -1810,7 +1869,6 @@ function drawWarmthBridge(ratio) {
     `rgba(240, 206, 134, ${0.13 * warmthBridge * ratio})`,
   );
   grad.addColorStop(1, "rgba(7, 11, 20, 0)");
-
   ctx.save();
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, width, height);
@@ -1834,18 +1892,15 @@ function drawEncounterGlow(ratio) {
   overlapPulse = max(0, overlapPulse - 0.025);
   const intensity = max(overlapHold * 0.75, overlapPulse);
   if (intensity <= 0.01) return;
-
   push();
   const ctx = drawingContext;
   const mx = (width * 0.5 + friendHand.x) * 0.5;
   const my = (height * 0.48 + friendHand.y) * 0.5;
   const radius = min(width, height) * (0.18 + 0.16 * intensity);
-
   const grad = ctx.createRadialGradient(mx, my, 4, mx, my, radius);
   grad.addColorStop(0, `rgba(255, 244, 212, ${0.22 * intensity * ratio})`);
   grad.addColorStop(0.45, `rgba(238, 206, 138, ${0.1 * intensity * ratio})`);
   grad.addColorStop(1, "rgba(7, 11, 20, 0)");
-
   ctx.save();
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, width, height);
@@ -1855,13 +1910,11 @@ function drawEncounterGlow(ratio) {
 
 function drawFistWarmth(center, palmSize, charge, ratio) {
   if (charge <= 0.01 || ratio <= 0) return;
-
   push();
   const ctx = drawingContext;
   const pulse = 0.86 + 0.14 * sin(frameCount * 0.08);
   const coreR = palmSize * (0.34 + 0.32 * charge) * pulse;
   const haloR = palmSize * (0.85 + 0.9 * charge);
-
   const grad = ctx.createRadialGradient(
     center.x,
     center.y,
@@ -1874,7 +1927,6 @@ function drawFistWarmth(center, palmSize, charge, ratio) {
   grad.addColorStop(0.35, `rgba(244, 204, 128, ${0.18 * charge * ratio})`);
   grad.addColorStop(0.75, `rgba(180, 138, 78, ${0.06 * charge * ratio})`);
   grad.addColorStop(1, "rgba(7, 11, 20, 0)");
-
   ctx.save();
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, width, height);
@@ -1889,7 +1941,6 @@ function drawFistWarmth(center, palmSize, charge, ratio) {
     fill(255, 243, 205, 150 * charge * ratio);
     circle(px, py, 2.2 + charge * 1.4);
   }
-
   fill(255, 245, 214, 130 * charge * ratio);
   circle(center.x, center.y, coreR * 0.42);
   pop();
@@ -1901,20 +1952,21 @@ function runGestures(hand, ratio) {
   let didWave = false;
   let wrist = pts[0];
   let palmSize = max(1, dist(wrist.x, wrist.y, pts[9].x, pts[9].y));
-
   let isFistClosed = false;
+
   if (hand.isWebcam) {
     let dIndex = dist(wrist.x, wrist.y, pts[8].x, pts[8].y) / palmSize;
     let dMiddle = dist(wrist.x, wrist.y, pts[12].x, pts[12].y) / palmSize;
     let dRing = dist(wrist.x, wrist.y, pts[16].x, pts[16].y) / palmSize;
     let dPinky = dist(wrist.x, wrist.y, pts[20].x, pts[20].y) / palmSize;
-
     isFistClosed =
       dIndex < 1.15 && dMiddle < 1.15 && dRing < 1.15 && dPinky < 1.22;
 
     if (!isFistClosed && isIndexPointing(hand)) {
       if (frameCount % 3 === 0) {
         spawnSandCluster(pts[8].x, pts[8].y, 2, ratio);
+        recordNodEffect("sand", pts[8].x, pts[8].y, 2);
+        broadcastEffect("sand", pts[8].x, pts[8].y, 2, 80);
       }
       if (appMode !== "alone") {
         setWhisper("starlight");
@@ -1957,20 +2009,19 @@ function runGestures(hand, ratio) {
   }
 
   let dToFriend = dist(c.x, c.y, friendHand.x, friendHand.y);
-  if (fistCharge > 0.15 && dToFriend < 175) {
-    let proximity = map(dToFriend, 175, 45, 0.15, 1.0, true);
+  if (fistCharge > 0.15 && dToFriend < 190) {
+    let proximity = map(dToFriend, 190, 45, 0.15, 1.0, true);
     let targetBridge = min(1.0, fistCharge * proximity * 1.15);
     warmthBridge = lerp(warmthBridge, targetBridge, 0.16);
     friendWarmthGlow = max(friendWarmthGlow, warmthBridge * 0.85);
-
     if (frameCount % 4 === 0) {
       const mx = lerp(c.x, friendHand.x, 0.55);
       const my = lerp(c.y, friendHand.y, 0.55);
       spawnSandCluster(mx, my, 2, ratio * warmthBridge);
       recordNodEffect("sand", mx, my, 2);
+      broadcastEffect("sand", mx, my, 2, 120);
     }
-
-    if (dToFriend < 88 && fistCharge > 0.22) {
+    if (dToFriend < 95 && fistCharge > 0.22) {
       let transfer = min(fistCharge * 0.04, 0.025);
       fistCharge = max(0.12, fistCharge - transfer);
       setWhisper("passing warmth");
@@ -1999,15 +2050,16 @@ function runGestures(hand, ratio) {
         alpha: 170 * ratio,
       });
       spawnSandCluster(c.x, c.y, 3, ratio);
+      recordNodEffect("sand", c.x, c.y, 3);
       if (!isFistClosed && warmthBridge <= 0.1 && !isIndexPointing(hand)) {
         setWhisper("wave");
+        broadcastHandState(hand, "wave");
       }
-      broadcastHandState(hand, "wave");
     }
   }
   prevCenter = c.copy();
 
-  if (dToFriend < 78) {
+  if (dToFriend < 88) {
     overlapHold = min(1.0, overlapHold + 0.08);
     overlapPulse = max(overlapPulse, 0.55);
     const ox = (c.x + friendHand.x) * 0.5;
@@ -2017,7 +2069,6 @@ function runGestures(hand, ratio) {
     if (fistCharge <= 0.15) {
       setWhisper("overlap");
     }
-
     if (!wasOverlapping) {
       wasOverlapping = true;
       overlapPulse = 1.0;
@@ -2033,7 +2084,7 @@ function runGestures(hand, ratio) {
 }
 
 // ==========================================
-// 8. 파스텔 패브릭 벽지 · 전등 · 우측 상단 별 & 편지 봉투 그래픽
+// 8. 파스텔 패브릭 벽지·전등·우측 상단 별 & 편지 봉투 그래픽
 // ==========================================
 function getCornerLampCenter() {
   return { x: 68, y: height - 68, r: 22 };
@@ -2061,10 +2112,8 @@ function drawCuteStarShape(outerR, innerR, points = 5) {
 function drawTopRightStarGraphic() {
   const star = getTopRightStarCenter();
   const isActive = peerConnected && peerPresenceGlow > 0.02;
-
   push();
   translate(star.x, star.y);
-
   if (isActive) {
     const rotAngle = frameCount * 0.024;
     const twinkle = 0.8 + 0.2 * sin(frameCount * 0.12);
@@ -2084,7 +2133,6 @@ function drawTopRightStarGraphic() {
     noStroke();
     fill(255, 224, 152, 235 * peerPresenceGlow);
     drawCuteStarShape(14, 6.2, 5);
-
     fill(255, 248, 220, 210 * peerPresenceGlow);
     drawCuteStarShape(4.2, 1.4, 4);
   } else {
@@ -2145,7 +2193,6 @@ function drawTopRightEnvelopeButton() {
 
   const w = 28;
   const h = 19;
-
   if (isRecordingNod) {
     fill(248, 206, 188, 235);
     stroke(255, 238, 226, 250);
@@ -2159,7 +2206,6 @@ function drawTopRightEnvelopeButton() {
   strokeWeight(1.5);
   rectMode(CENTER);
   rect(0, 0, w, h, 4);
-
   noFill();
   line(-w * 0.45, -h * 0.42, 0, h * 0.06);
   line(w * 0.45, -h * 0.42, 0, h * 0.06);
@@ -2187,16 +2233,15 @@ function drawTopRightEnvelopeButton() {
     fill(255, 168, 142, 235);
     circle(w * 0.42, -h * 0.45, 6.5);
   }
+
   pop();
 }
 
 function drawPastelWallpaper(ratio) {
   if (!wallpaperTile) return;
-
   const tileW = wallpaperTile.width;
   const tileH = wallpaperTile.height;
   const tintAlpha = lerp(26, 118, ratio);
-
   push();
   tint(255, tintAlpha);
   for (let x = 0; x < width; x += tileW) {
@@ -2232,12 +2277,10 @@ function drawAmbientSky(ratio) {
     p.x += p.driftX;
     p.y += p.driftY;
     p.twinkle += 0.02;
-
     if (p.x < 0) p.x = width;
     if (p.x > width) p.x = 0;
     if (p.y < 0) p.y = height;
     if (p.y > height) p.y = 0;
-
     const tw = 0.65 + 0.35 * sin(p.twinkle);
     const boost = lerp(0.75, 1.35, ratio);
     fill(215, 226, 250, p.alpha * tw * boost);
@@ -2253,11 +2296,9 @@ function drawMoonlightGlow(ratio) {
   const my = height * 0.16;
   const rad = max(width, height) * 0.42;
   const strength = lerp(0.06, 0.13, ratio);
-
   const grad = ctx.createRadialGradient(mx, my, 8, mx, my, rad);
   grad.addColorStop(0, `rgba(182, 206, 252, ${strength})`);
   grad.addColorStop(1, "rgba(7, 11, 20, 0)");
-
   ctx.save();
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, width, height);
@@ -2312,7 +2353,6 @@ function drawCornerLamp(ratio) {
 
 function drawSandTrail(trailArr, maxAlpha) {
   if (!trailArr || trailArr.length < 2 || maxAlpha <= 0) return;
-
   push();
   noFill();
   for (let i = 1; i < trailArr.length; i++) {
@@ -2418,8 +2458,10 @@ function mouseReleased() {
   if (mouseButton === RIGHT && manualFistHeld) {
     manualFistHeld = false;
     if (fistCharge > 0.25) {
-      spawnSandCluster(mouseX, mouseY, 12, 1);
-      recordNodEffect("sand", mouseX, mouseY, 12);
+      const burstCount = 12;
+      spawnSandCluster(mouseX, mouseY, burstCount, 1);
+      recordNodEffect("sand", mouseX, mouseY, burstCount);
+      broadcastEffect("sand", mouseX, mouseY, burstCount, 0);
     }
   }
 }
@@ -2427,21 +2469,33 @@ function mouseReleased() {
 function keyPressed() {
   if (key === "1") {
     if (!lampOn) turnLampOn({ broadcast: true });
-    spawnSandCluster(width * 0.5, height * 0.5, 14, 1);
-    recordNodEffect("sand", width * 0.5, height * 0.5, 14);
+    const ex = width * 0.5;
+    const ey = height * 0.5;
+    spawnSandCluster(ex, ey, 14, 1);
+    recordNodEffect("sand", ex, ey, 14);
+    broadcastEffect("sand", ex, ey, 14, 0);
   } else if (key === "2") {
     if (!lampOn) turnLampOn({ broadcast: true });
-    spawnHeartLightEffect(width * 0.5, height * 0.48, 1);
-    recordNodEffect("heart", width * 0.5, height * 0.48, 1);
+    const ex = width * 0.5;
+    const ey = height * 0.48;
+    spawnHeartLightEffect(ex, ey, 1);
+    recordNodEffect("heart", ex, ey, 1);
+    broadcastEffect("heart", ex, ey, 1, 0);
   } else if (key === "3") {
     if (!lampOn) turnLampOn({ broadcast: true });
-    spawnBirdLightEffect(width * 0.5, height * 0.45, 1);
-    recordNodEffect("bird", width * 0.5, height * 0.45, 1);
+    const ex = width * 0.5;
+    const ey = height * 0.45;
+    spawnBirdLightEffect(ex, ey, 1);
+    recordNodEffect("bird", ex, ey, 1);
+    broadcastEffect("bird", ex, ey, 1, 0);
   } else if (key === "4") {
     if (!lampOn) turnLampOn({ broadcast: true });
+    const ex = width * 0.5;
+    const ey = height * 0.42;
     middleFingerFlickerUntil = millis() + 500;
-    spawnMiddleFingerSparks(width * 0.5, height * 0.42);
-    recordNodEffect("spark", width * 0.5, height * 0.42, 28);
+    spawnMiddleFingerSparks(ex, ey);
+    recordNodEffect("spark", ex, ey, 28);
+    broadcastEffect("spark", ex, ey, 28, 0);
   } else if (key === "p" || key === "P") {
     manualPointingActive = !manualPointingActive;
   } else if (key === "m" || key === "M") {
@@ -2451,6 +2505,7 @@ function keyPressed() {
     fullscreen(!fullscreen());
   } else if (key === "r" || key === "R") {
     savedTrail = [];
+    friendTrail = [];
     sandParticles = [];
     lightRays = [];
     jointLightEffects = [];
