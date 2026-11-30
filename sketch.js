@@ -45,6 +45,22 @@ let lastHandSeenTime = 0;
 let shadowLayer;
 let wallpaperTile;
 
+// 벽면 정사각형 액자 3개 상태 & 저장 키
+const WALL_FRAMES_STORAGE_KEY = `shadow_room_frames_${roomId}`;
+const NUM_WALL_FRAMES = 3;
+let wallFrames = [
+  { dataUrl: null, img: null, hoverGlow: 0 },
+  { dataUrl: null, img: null, hoverGlow: 0 },
+  { dataUrl: null, img: null, hoverGlow: 0 },
+];
+let frameFileInput = null;
+let activeFramePickIndex = -1;
+
+// 작은 창문 & 바깥 밤하늘 상태
+let windowStars = [];
+let shootingStar = null;
+let lastShootingStarTime = 0;
+
 // 조명 상태 & 3분 세션 타이머 (숫자 타이머는 화면에 표시하지 않음)
 let lampOn = false;
 let lampSessionStartTime = 0;
@@ -340,6 +356,352 @@ function resolveRoomId() {
   return room;
 }
 
+// ==========================================
+// 3-C. 벽면 정사각형 액자 3개(사진 넣기·교체·저장)
+// ==========================================
+function initWallFramePicker() {
+  if (frameFileInput) return;
+  frameFileInput = document.createElement("input");
+  frameFileInput.type = "file";
+  frameFileInput.accept = "image/*";
+  frameFileInput.style.display = "none";
+
+  frameFileInput.addEventListener("change", (e) => {
+    const file = e.target.files && e.target.files[0];
+    const targetIdx = activeFramePickIndex;
+    frameFileInput.value = "";
+    activeFramePickIndex = -1;
+
+    if (!file || targetIdx < 0 || targetIdx >= NUM_WALL_FRAMES) return;
+
+    const reader = new FileReader();
+    reader.onload = () => {
+      const imgEl = new Image();
+      imgEl.onload = () => {
+        const resizedDataUrl = resizeImageToSquareDataUrl(imgEl, 420, 0.82);
+        wallFrames[targetIdx].dataUrl = resizedDataUrl;
+        wallFrames[targetIdx].img = loadImage(resizedDataUrl);
+        saveWallFramesToStorage();
+        setWhisper("frame updated");
+      };
+      imgEl.src = reader.result;
+    };
+    reader.readAsDataURL(file);
+  });
+
+  document.body.appendChild(frameFileInput);
+}
+
+function resizeImageToSquareDataUrl(imgEl, maxSize = 420, quality = 0.82) {
+  const canvas = document.createElement("canvas");
+  canvas.width = maxSize;
+  canvas.height = maxSize;
+  const ctx = canvas.getContext("2d");
+
+  const sw = imgEl.naturalWidth || imgEl.width || maxSize;
+  const sh = imgEl.naturalHeight || imgEl.height || maxSize;
+  const side = Math.min(sw, sh);
+  const sx = (sw - side) * 0.5;
+  const sy = (sh - side) * 0.5;
+
+  ctx.drawImage(imgEl, sx, sy, side, side, 0, 0, maxSize, maxSize);
+  try {
+    return canvas.toDataURL("image/jpeg", quality);
+  } catch (e) {
+    return canvas.toDataURL("image/png");
+  }
+}
+
+function loadWallFramesFromStorage() {
+  try {
+    const raw = localStorage.getItem(WALL_FRAMES_STORAGE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return;
+
+    for (let i = 0; i < NUM_WALL_FRAMES; i++) {
+      const item = parsed[i];
+      if (item && typeof item.dataUrl === "string" && item.dataUrl.length > 0) {
+        wallFrames[i].dataUrl = item.dataUrl;
+        wallFrames[i].img = loadImage(item.dataUrl);
+      }
+    }
+  } catch (e) {}
+}
+
+function saveWallFramesToStorage() {
+  try {
+    const payload = wallFrames.map((f) => ({ dataUrl: f.dataUrl || null }));
+    localStorage.setItem(WALL_FRAMES_STORAGE_KEY, JSON.stringify(payload));
+  } catch (e) {
+    setWhisper("storage full");
+  }
+}
+
+function openFramePhotoPicker(index) {
+  initWallFramePicker();
+  activeFramePickIndex = index;
+  frameFileInput.click();
+}
+
+function getWallFrameRects() {
+  const maxSpan = min(width - 190, 420);
+  const gap = max(14, min(26, maxSpan * 0.065));
+  const size = constrain(floor((maxSpan - gap * 2) / 3), 58, 96);
+  const totalW = size * 3 + gap * 2;
+  const startX = (width - totalW) * 0.5;
+  const topY = 30;
+
+  const rects = [];
+  for (let i = 0; i < NUM_WALL_FRAMES; i++) {
+    rects.push({
+      index: i,
+      x: startX + i * (size + gap),
+      y: topY,
+      size,
+    });
+  }
+  return rects;
+}
+
+function drawWallFrames(ratio) {
+  const rects = getWallFrameRects();
+  const lightBoost = lerp(0.32, 1.0, ratio);
+
+  for (const r of rects) {
+    const frame = wallFrames[r.index];
+    const isHover =
+      mouseX >= r.x &&
+      mouseX <= r.x + r.size &&
+      mouseY >= r.y &&
+      mouseY <= r.y + r.size;
+    frame.hoverGlow = lerp(frame.hoverGlow, isHover ? 1 : 0, 0.16);
+
+    push();
+    const lift = -frame.hoverGlow * 2.5;
+    translate(r.x, r.y + lift);
+
+    const ctx = drawingContext;
+    ctx.save();
+    ctx.shadowColor = `rgba(4, 7, 14, ${lerp(0.55, 0.36, ratio)})`;
+    ctx.shadowBlur = 14 + frame.hoverGlow * 5;
+    ctx.shadowOffsetX = 0;
+    ctx.shadowOffsetY = 5;
+
+    const borderCol = lerpColor(
+      color(68, 62, 58, 225),
+      color(178, 152, 118, 245),
+      ratio,
+    );
+    fill(borderCol);
+    stroke(235, 218, 192, (75 + frame.hoverGlow * 95) * lightBoost);
+    strokeWeight(1.2);
+    rect(0, 0, r.size, r.size, 4);
+    ctx.restore();
+
+    const pad = max(5, floor(r.size * 0.085));
+    const innerSize = r.size - pad * 2;
+
+    fill(lerpColor(color(24, 29, 42), color(236, 228, 214), ratio));
+    noStroke();
+    rect(pad, pad, innerSize, innerSize, 2);
+
+    const picPad = max(2, floor(innerSize * 0.06));
+    const picSize = innerSize - picPad * 2;
+    const picX = pad + picPad;
+    const picY = pad + picPad;
+
+    if (frame.img) {
+      push();
+      const tintAlpha = lerp(115, 250, ratio);
+      tint(255, tintAlpha);
+      image(frame.img, picX, picY, picSize, picSize);
+      noTint();
+
+      if (ratio < 0.85) {
+        fill(9, 14, 26, (1 - ratio) * 110);
+        rect(picX, picY, picSize, picSize);
+      }
+
+      fill(255, 248, 232, (10 + frame.hoverGlow * 14) * lightBoost);
+      triangle(
+        picX,
+        picY,
+        picX + picSize * 0.62,
+        picY,
+        picX,
+        picY + picSize * 0.62,
+      );
+      pop();
+    } else {
+      stroke(155, 168, 192, (85 + frame.hoverGlow * 95) * lightBoost);
+      strokeWeight(1.2);
+      const cx = picX + picSize * 0.5;
+      const cy = picY + picSize * 0.5;
+      const plusLen = max(5, picSize * 0.14);
+      line(cx - plusLen, cy, cx + plusLen, cy);
+      line(cx, cy - plusLen, cx, cy + plusLen);
+    }
+
+    pop();
+  }
+}
+
+// ==========================================
+// 3-D. 작은 창문 & 바깥 밤하늘
+// ==========================================
+function initWindowStars() {
+  windowStars = [];
+  for (let i = 0; i < 16; i++) {
+    windowStars.push({
+      nx: random(0.14, 0.86),
+      ny: random(0.16, 0.82),
+      r: random(1.1, 2.5),
+      phase: random(TWO_PI),
+      speed: random(0.03, 0.08),
+    });
+  }
+}
+
+function getSmallWindowRect() {
+  const w = constrain(min(width * 0.14, height * 0.21), 84, 132);
+  const h = w * 1.18;
+  const x = 34;
+  const y = constrain(height * 0.27, 135, max(145, height - h - 155));
+  return { x, y, w, h };
+}
+
+function drawSmallNightWindow(ratio) {
+  const win = getSmallWindowRect();
+  const now = millis();
+
+  if (
+    peerConnected &&
+    !shootingStar &&
+    now - lastShootingStarTime > 7500 &&
+    random() < 0.008
+  ) {
+    lastShootingStarTime = now;
+    shootingStar = {
+      x: win.x + win.w * random(0.2, 0.55),
+      y: win.y + win.h * random(0.16, 0.38),
+      vx: random(1.8, 2.7),
+      vy: random(0.9, 1.5),
+      life: 1.0,
+    };
+  }
+
+  push();
+  const ctx = drawingContext;
+  ctx.save();
+  ctx.shadowColor = `rgba(4, 7, 14, ${lerp(0.6, 0.38, ratio)})`;
+  ctx.shadowBlur = 16;
+  ctx.shadowOffsetX = 0;
+  ctx.shadowOffsetY = 6;
+
+  // 아치형 나무 창틀 외곽
+  const frameCol = lerpColor(
+    color(64, 58, 55, 232),
+    color(172, 146, 114, 248),
+    ratio,
+  );
+  fill(frameCol);
+  stroke(236, 220, 196, lerp(65, 145, ratio));
+  strokeWeight(1.3);
+  rect(win.x, win.y, win.w, win.h, win.w * 0.46, win.w * 0.46, 6, 6);
+  ctx.restore();
+
+  const pad = max(6, floor(win.w * 0.08));
+  const ix = win.x + pad;
+  const iy = win.y + pad;
+  const iw = win.w - pad * 2;
+  const ih = win.h - pad * 2;
+  const rTop = iw * 0.44;
+
+  // 바깥 밤하늘 그라데이션
+  const skyGrad = ctx.createLinearGradient(ix, iy, ix, iy + ih);
+  skyGrad.addColorStop(0, "rgb(10, 17, 34)");
+  skyGrad.addColorStop(0.65, "rgb(18, 29, 54)");
+  skyGrad.addColorStop(1, "rgb(27, 39, 66)");
+  ctx.save();
+  ctx.beginPath();
+  ctx.roundRect(ix, iy, iw, ih, [rTop, rTop, 4, 4]);
+  ctx.clip();
+
+  ctx.fillStyle = skyGrad;
+  ctx.fillRect(ix, iy, iw, ih);
+
+  // 창밖 둥근 달과 달빛
+  const moonX = ix + iw * 0.68;
+  const moonY = iy + ih * 0.28;
+  const moonR = max(7, iw * 0.11);
+  const moonGlow = ctx.createRadialGradient(
+    moonX,
+    moonY,
+    2,
+    moonX,
+    moonY,
+    moonR * 2.8,
+  );
+  moonGlow.addColorStop(0, "rgba(232, 240, 255, 0.34)");
+  moonGlow.addColorStop(1, "rgba(232, 240, 255, 0)");
+  ctx.fillStyle = moonGlow;
+  ctx.beginPath();
+  ctx.arc(moonX, moonY, moonR * 2.8, 0, Math.PI * 2);
+  ctx.fill();
+
+  noStroke();
+  fill(242, 246, 255, 225);
+  circle(moonX, moonY, moonR * 2);
+
+  // 창밖 반짝이는 별들
+  for (const st of windowStars) {
+    const tw = 0.45 + 0.55 * sin(frameCount * st.speed + st.phase);
+    const sx = ix + st.nx * iw;
+    const sy = iy + st.ny * ih;
+    fill(232, 240, 255, 195 * tw);
+    circle(sx, sy, st.r);
+  }
+
+  // 친구 접속 시 창밖 별똥별
+  if (shootingStar) {
+    shootingStar.x += shootingStar.vx;
+    shootingStar.y += shootingStar.vy;
+    shootingStar.life -= 0.025;
+    stroke(255, 244, 214, shootingStar.life * 225);
+    strokeWeight(1.5);
+    line(
+      shootingStar.x,
+      shootingStar.y,
+      shootingStar.x - shootingStar.vx * 8,
+      shootingStar.y - shootingStar.vy * 8,
+    );
+    if (shootingStar.life <= 0) {
+      shootingStar = null;
+    }
+  }
+
+  // 창살 십자 프레임
+  stroke(frameCol);
+  strokeWeight(max(2.5, win.w * 0.032));
+  line(ix + iw * 0.5, iy, ix + iw * 0.5, iy + ih);
+  line(ix, iy + ih * 0.54, ix + iw, iy + ih * 0.54);
+
+  // 유리 위 은은한 빛 반사
+  noStroke();
+  fill(255, 248, 232, lerp(8, 22, ratio));
+  triangle(ix, iy, ix + iw * 0.65, iy, ix, iy + ih * 0.55);
+
+  ctx.restore();
+
+  // 창문 아래 얇은 창턱
+  fill(frameCol);
+  noStroke();
+  rect(win.x - 4, win.y + win.h - 2, win.w + 8, 7, 3);
+
+  pop();
+}
+
 // 기존 상단 상시 바는 숨기고, 편지 봉투 클릭 시에만 [안부 남기기/저장하기/재생하기] 표시
 function syncEnvelopeAndStatusUi() {
   const hiddenTopLabels = [
@@ -539,6 +901,9 @@ function setup() {
 
   healingAudio = new HealingAmbientAudio();
   wallpaperTile = buildPastelFabricTile();
+  initWindowStars();
+  initWallFramePicker();
+  loadWallFramesFromStorage();
 
   syncEnvelopeAndStatusUi();
   setTimeout(syncEnvelopeAndStatusUi, 180);
@@ -1467,6 +1832,8 @@ function draw() {
   drawPastelWallpaper(ratio);
   drawAmbientSky(ratio);
   drawMoonlightGlow(ratio);
+  drawSmallNightWindow(ratio);
+  drawWallFrames(ratio);
   drawCornerLamp(ratio * flickerFactor);
   drawTopRightStarGraphic();
   drawTopRightEnvelopeButton();
@@ -2440,6 +2807,19 @@ function mousePressed() {
   if (dist(mouseX, mouseY, env.x, env.y) <= env.r + 8) {
     toggleEnvelopeMenu();
     return;
+  }
+
+  const frameRects = getWallFrameRects();
+  for (const r of frameRects) {
+    if (
+      mouseX >= r.x &&
+      mouseX <= r.x + r.size &&
+      mouseY >= r.y &&
+      mouseY <= r.y + r.size
+    ) {
+      openFramePhotoPicker(r.index);
+      return;
+    }
   }
 
   if (envelopeMenuOpen && !isRecordingNod) {
