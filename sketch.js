@@ -5,8 +5,8 @@ const REALTIME_CONFIG = {
   enabled: true,
   supabaseUrl: "https://hxvxpkhlrxvushlvtrzy.supabase.co",
   supabaseAnonKey: "sb_publishable_E6m0WuH1V5XjfOKAhjhMQ_PZZZT_io",
-  sendIntervalMs: 50, // 약 20fps 전송 (동시 그림자 반응성 향상)
-  heartbeatIntervalMs: 2500, // 접속 유지용 가벼운 하트비트 간격
+  sendIntervalMs: 180, // 게이트웨이 요청 폭주 완화를 위한 전송 간격
+  heartbeatIntervalMs: 6000, // 접속 유지용 하트비트 간격
 };
 
 // 매번 초대 링크를 보내지 않고 함께 머무는 고정 방 기본값
@@ -2188,7 +2188,7 @@ function draw() {
 
   sendPresenceHeartbeat(false);
 
-  if (peerConnected && millis() - lastPeerSeenTime > 12000) {
+  if (peerConnected && millis() - lastPeerSeenTime > 18000) {
     peerConnected = false;
     peerLampLit = false;
     appMode = "alone";
@@ -2268,7 +2268,7 @@ function draw() {
         createdAt: nowMs,
       });
       if (savedTrail.length > 140) savedTrail.shift();
-      broadcastEffect("trail", trailPos.x, trailPos.y, 1, 70);
+      broadcastEffect("trail", trailPos.x, trailPos.y, 1, 160);
     }
   }
 
@@ -2561,7 +2561,7 @@ function computeConvexHull(points) {
 
 function updateFriendShadow(ratio) {
   friendHand.t += 0.012;
-  if (friendHand.hasRemote && millis() - lastPeerSeenTime < 12000) {
+  if (friendHand.hasRemote && millis() - lastPeerSeenTime < 18000) {
     friendHand.x = lerp(friendHand.x, friendHand.targetX, 0.28);
     friendHand.y = lerp(friendHand.y, friendHand.targetY, 0.28);
     friendHand.wristX = lerp(friendHand.wristX, friendHand.targetWristX, 0.28);
@@ -2737,7 +2737,7 @@ function runGestures(hand, ratio) {
       if (frameCount % 3 === 0) {
         spawnSandCluster(pts[8].x, pts[8].y, 2, ratio);
         recordNodEffect("sand", pts[8].x, pts[8].y, 2);
-        broadcastEffect("sand", pts[8].x, pts[8].y, 2, 80);
+        broadcastEffect("sand", pts[8].x, pts[8].y, 2, 180);
       }
       if (appMode !== "alone") {
         setWhisper("starlight");
@@ -2790,13 +2790,13 @@ function runGestures(hand, ratio) {
       const my = lerp(c.y, friendHand.y, 0.55);
       spawnSandCluster(mx, my, 2, ratio * warmthBridge);
       recordNodEffect("sand", mx, my, 2);
-      broadcastEffect("sand", mx, my, 2, 120);
+      broadcastEffect("sand", mx, my, 2, 220);
     }
     if (dToFriend < 95 && fistCharge > 0.22) {
       let transfer = min(fistCharge * 0.04, 0.025);
       fistCharge = max(0.12, fistCharge - transfer);
       setWhisper("passing warmth");
-      if (frameCount % 12 === 0) {
+      if (frameCount % 18 === 0) {
         broadcastHandState(hand, "warmth_share");
       }
     } else {
