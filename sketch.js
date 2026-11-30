@@ -72,6 +72,8 @@ let manualPointingActive = false;
 let dustParticles = [];
 let sandParticles = [];
 let lightRays = [];
+let victoryStars = [];
+let indexTouchBursts = [];
 let prevCenter = null;
 
 // 주먹 쥐기 & 온기 전달 인터랙션 상태
@@ -88,6 +90,14 @@ let friendHand = {
   y: 0,
   targetX: 0,
   targetY: 0,
+  wristX: 0,
+  wristY: 0,
+  targetWristX: 0,
+  targetWristY: 0,
+  indexX: 0,
+  indexY: 0,
+  targetIndexX: 0,
+  targetIndexY: 0,
   tilt: Math.PI,
   targetTilt: Math.PI,
   scale: 1.42,
@@ -96,6 +106,7 @@ let friendHand = {
   hasRemote: false,
   fistCharge: 0,
   isPointing: false,
+  isHalfHeart: false,
 };
 
 let overlapPulse = 0;
@@ -108,13 +119,15 @@ let mailboxHoverGlow = 0;
 let envelopeMenuOpen = false;
 let mailboxDrawerOpen = false;
 
-// 추가 기능 상태: 뽀짝 부엉이 & 오르골 사운드 / 합작 빛 효과(하트·새) / 이스터 에그(스파크)
+// 추가 기능 상태: 뽀짝 부엉이 & 오르골 사운드 / 합작 빛 효과(검지 터치·손목 X크로스·하트·새) / 브이 별 / 이스터 에그(스파크)
 let healingAudio = null;
 let jointLightEffects = [];
 let sparkParticles = [];
-let prevWingSpanY = null;
+let lastIndexTouchTime = 0;
+let lastWristCrossTime = 0;
 let lastHeartEffectTime = 0;
 let lastBirdEffectTime = 0;
+let lastVictoryStarTime = 0;
 let lastMiddleFingerTime = 0;
 let middleFingerFlickerUntil = 0;
 
@@ -848,9 +861,38 @@ function buildPastelFabricTile() {
   return pg;
 }
 
+function getMobileViewportSize() {
+  const vv = window.visualViewport;
+  const w = vv ? Math.round(vv.width) : window.innerWidth;
+  const h = vv ? Math.round(vv.height) : window.innerHeight;
+  return {
+    w: Math.max(1, w || windowWidth),
+    h: Math.max(1, Math.max(h || 0, window.innerHeight || 0)),
+  };
+}
+
+function syncCanvasToViewport() {
+  const vp = getMobileViewportSize();
+  if (width !== vp.w || height !== vp.h) {
+    resizeCanvas(vp.w, vp.h);
+  }
+  if (
+    shadowLayer &&
+    (shadowLayer.width !== vp.w || shadowLayer.height !== vp.h)
+  ) {
+    shadowLayer.resizeCanvas(vp.w, vp.h);
+  }
+  syncEnvelopeAndStatusUi();
+}
+
 function setup() {
-  let cnv = createCanvas(windowWidth, windowHeight);
+  const vp = getMobileViewportSize();
+  let cnv = createCanvas(vp.w, vp.h);
   cnv.parent("canvas-container");
+
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener("resize", syncCanvasToViewport);
+  }
 
   healingAudio = new HealingAmbientAudio();
   wallpaperTile = buildPastelFabricTile();
@@ -870,8 +912,16 @@ function setup() {
   friendHand.y = height * 0.48;
   friendHand.targetX = friendHand.x;
   friendHand.targetY = friendHand.y;
+  friendHand.wristX = friendHand.x;
+  friendHand.wristY = friendHand.y + 42;
+  friendHand.targetWristX = friendHand.wristX;
+  friendHand.targetWristY = friendHand.wristY;
+  friendHand.indexX = friendHand.x;
+  friendHand.indexY = friendHand.y - 48;
+  friendHand.targetIndexX = friendHand.indexX;
+  friendHand.targetIndexY = friendHand.indexY;
 
-  shadowLayer = createGraphics(windowWidth, windowHeight);
+  shadowLayer = createGraphics(vp.w, vp.h);
   shadowLayer.pixelDensity(pixelDensity());
 
   for (let i = 0; i < 65; i++) {
@@ -896,11 +946,7 @@ function setup() {
 }
 
 function windowResized() {
-  resizeCanvas(windowWidth, windowHeight);
-  if (shadowLayer) {
-    shadowLayer.resizeCanvas(windowWidth, windowHeight);
-  }
-  syncEnvelopeAndStatusUi();
+  syncCanvasToViewport();
 }
 
 // ==========================================
@@ -1144,10 +1190,14 @@ function pruneExpiredTrail(trailArr, now = millis()) {
 function applyRemoteEffect(effectType, ex, ey, count = 6, ratio = 1) {
   if (effectType === "sand") {
     spawnSandCluster(ex, ey, count, ratio);
+  } else if (effectType === "index_touch") {
+    spawnIndexTouchStrongLight(ex, ey, ratio);
   } else if (effectType === "heart") {
     spawnHeartLightEffect(ex, ey, ratio);
   } else if (effectType === "bird") {
     spawnBirdLightEffect(ex, ey, ratio);
+  } else if (effectType === "v_star") {
+    spawnVictoryStars(ex, ey, count, ratio);
   } else if (effectType === "spark") {
     middleFingerFlickerUntil = millis() + 500;
     spawnMiddleFingerSparks(ex, ey);
@@ -1199,6 +1249,20 @@ function initRealtimeRoom() {
         friendHand.targetX = constrain(payload.nx, 0, 1) * width;
         friendHand.targetY = constrain(payload.ny, 0, 1) * height;
       }
+      if (typeof payload.wnx === "number" && typeof payload.wny === "number") {
+        friendHand.targetWristX = constrain(payload.wnx, 0, 1) * width;
+        friendHand.targetWristY = constrain(payload.wny, 0, 1) * height;
+      } else {
+        friendHand.targetWristX = friendHand.targetX;
+        friendHand.targetWristY = friendHand.targetY + 42;
+      }
+      if (typeof payload.inx === "number" && typeof payload.iny === "number") {
+        friendHand.targetIndexX = constrain(payload.inx, 0, 1) * width;
+        friendHand.targetIndexY = constrain(payload.iny, 0, 1) * height;
+      } else {
+        friendHand.targetIndexX = friendHand.targetX;
+        friendHand.targetIndexY = friendHand.targetY - 48;
+      }
       if (typeof payload.tilt === "number") {
         friendHand.targetTilt = payload.tilt;
       }
@@ -1210,6 +1274,7 @@ function initRealtimeRoom() {
         friendWarmthGlow = max(friendWarmthGlow, friendHand.fistCharge * 0.75);
       }
       friendHand.isPointing = Boolean(payload.isPointing);
+      friendHand.isHalfHeart = Boolean(payload.isHalfHeart);
 
       const fx = friendHand.targetX;
       const fy = friendHand.targetY;
@@ -1220,6 +1285,20 @@ function initRealtimeRoom() {
         setWhisper("friend waved");
       } else if (payload.gesture === "overlap") {
         overlapPulse = max(overlapPulse, 0.9);
+      } else if (payload.gesture === "index_touch") {
+        spawnIndexTouchStrongLight(
+          friendHand.targetIndexX,
+          friendHand.targetIndexY,
+          efRatio,
+        );
+        setWhisper("index light");
+      } else if (payload.gesture === "wrist_cross") {
+        spawnBirdLightEffect(
+          friendHand.targetWristX,
+          friendHand.targetWristY,
+          efRatio,
+        );
+        setWhisper("feather shadow");
       } else if (payload.gesture === "fist_release") {
         spawnSandCluster(fx, fy, 10, efRatio);
         friendWarmthGlow = max(friendWarmthGlow, 0.85);
@@ -1235,6 +1314,9 @@ function initRealtimeRoom() {
       } else if (payload.gesture === "joint_bird") {
         spawnBirdLightEffect(fx, fy, efRatio);
         setWhisper("wing shadow");
+      } else if (payload.gesture === "victory_stars") {
+        spawnVictoryStars(fx, fy, 9, efRatio);
+        setWhisper("victory stars");
       } else if (payload.gesture === "middle_spark") {
         middleFingerFlickerUntil = millis() + 500;
         spawnMiddleFingerSparks(fx, fy);
@@ -1313,6 +1395,9 @@ function broadcastHandState(hand, gestureName = null) {
   }
   lastBroadcastTime = now;
 
+  const wristPt = hand.points && hand.points[0] ? hand.points[0] : hand.center;
+  const indexPt = hand.points && hand.points[8] ? hand.points[8] : hand.center;
+
   realtimeChannel.send({
     type: "broadcast",
     event: "hand_update",
@@ -1320,11 +1405,16 @@ function broadcastHandState(hand, gestureName = null) {
       sender: clientId,
       nx: constrain(hand.center.x / max(1, width), 0, 1),
       ny: constrain(hand.center.y / max(1, height), 0, 1),
+      wnx: constrain(wristPt.x / max(1, width), 0, 1),
+      wny: constrain(wristPt.y / max(1, height), 0, 1),
+      inx: constrain(indexPt.x / max(1, width), 0, 1),
+      iny: constrain(indexPt.y / max(1, height), 0, 1),
       tilt: estimateHandTilt(hand),
       scale: estimateHandScale(hand),
       lampOn: lampOn && !isLampFadingOut,
       fistCharge: fistCharge,
       isPointing: isIndexPointing(hand),
+      isHalfHeart: isHalfHeartPose(hand),
       gesture: gestureName,
     },
   });
@@ -1616,8 +1706,211 @@ function updateReplayNod(ratio) {
 }
 
 // ==========================================
-// 6-B. 제스처 판별 & 빛 효과 (검지 궤적 / 합작 하트·새 / 스파크)
+// 6-B. 제스처 판별 & 빛 효과 (검지 궤적 / 브이 별 / 검지 터치 광채 / 손목 X크로스 깃털 / 반쪽 하트 합체 / 스파크)
 // ==========================================
+function isVictorySign(hand) {
+  if (!hand || !hand.points || hand.points.length < 21 || !hand.isWebcam) {
+    return false;
+  }
+  const pts = hand.points;
+  const wrist = pts[0];
+  const palmSize = max(1, dist(wrist.x, wrist.y, pts[9].x, pts[9].y));
+  const dIndex = dist(wrist.x, wrist.y, pts[8].x, pts[8].y) / palmSize;
+  const dMiddle = dist(wrist.x, wrist.y, pts[12].x, pts[12].y) / palmSize;
+  const dRing = dist(wrist.x, wrist.y, pts[16].x, pts[16].y) / palmSize;
+  const dPinky = dist(wrist.x, wrist.y, pts[20].x, pts[20].y) / palmSize;
+  const vSpread = dist(pts[8].x, pts[8].y, pts[12].x, pts[12].y) / palmSize;
+  return (
+    dIndex > 1.42 &&
+    dMiddle > 1.42 &&
+    dRing < 1.24 &&
+    dPinky < 1.28 &&
+    vSpread > 0.24
+  );
+}
+
+// 손가락 끝을 둥글게 구부려 하트 반쪽을 만드는 손모양 판별
+function isHalfHeartPose(hand) {
+  if (!hand || !hand.points || hand.points.length < 21) return false;
+  if (!hand.isWebcam) return false;
+  const pts = hand.points;
+  const wrist = pts[0];
+  const palmSize = max(1, dist(wrist.x, wrist.y, pts[9].x, pts[9].y));
+
+  const dIndex = dist(wrist.x, wrist.y, pts[8].x, pts[8].y) / palmSize;
+  const dMiddle = dist(wrist.x, wrist.y, pts[12].x, pts[12].y) / palmSize;
+  const dRing = dist(wrist.x, wrist.y, pts[16].x, pts[16].y) / palmSize;
+  const dPinky = dist(wrist.x, wrist.y, pts[20].x, pts[20].y) / palmSize;
+
+  const fingersCurvedArch =
+    dIndex >= 0.88 &&
+    dIndex <= 1.44 &&
+    dMiddle >= 0.84 &&
+    dMiddle <= 1.4 &&
+    dRing >= 0.78 &&
+    dRing <= 1.36 &&
+    dPinky >= 0.72 &&
+    dPinky <= 1.32;
+
+  const indexTipToMiddleTip =
+    dist(pts[8].x, pts[8].y, pts[12].x, pts[12].y) / palmSize;
+
+  return fingersCurvedArch && indexTipToMiddleTip < 0.72;
+}
+
+function spawnIndexTouchStrongLight(x, y, ratio = 1) {
+  const glowScale = max(0.45, ratio);
+  indexTouchBursts.push({
+    x,
+    y,
+    life: 1.0,
+    ratio: glowScale,
+  });
+
+  spawnSandCluster(x, y, 16, glowScale * 1.25);
+
+  for (let i = 0; i < 14; i++) {
+    const ang = (TWO_PI / 14) * i + random(-0.14, 0.14);
+    const spd = random(2.4, 5.8);
+    lightRays.push({
+      x,
+      y,
+      vx: cos(ang) * spd,
+      vy: sin(ang) * spd,
+      len: random(24, 58),
+      alpha: 235 * glowScale,
+    });
+  }
+}
+
+function updateIndexTouchBursts() {
+  for (let i = indexTouchBursts.length - 1; i >= 0; i--) {
+    const b = indexTouchBursts[i];
+    b.life -= 0.022;
+    if (b.life <= 0) {
+      indexTouchBursts.splice(i, 1);
+      continue;
+    }
+
+    const prog = 1 - b.life;
+    const pulse = 1 + 0.12 * sin(frameCount * 0.35);
+    const maxR = min(width, height) * 0.24;
+    const coreR = (18 + prog * maxR * 0.55) * pulse;
+    const outerR = 26 + prog * maxR;
+
+    push();
+    const ctx = drawingContext;
+    const grad = ctx.createRadialGradient(b.x, b.y, 2, b.x, b.y, outerR);
+    grad.addColorStop(0, `rgba(255, 252, 232, ${0.78 * b.life * b.ratio})`);
+    grad.addColorStop(0.32, `rgba(255, 224, 142, ${0.46 * b.life * b.ratio})`);
+    grad.addColorStop(0.68, `rgba(246, 196, 112, ${0.18 * b.life * b.ratio})`);
+    grad.addColorStop(1, "rgba(255, 224, 142, 0)");
+
+    ctx.save();
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(b.x, b.y, outerR, 0, TWO_PI);
+    ctx.fill();
+    ctx.restore();
+
+    noFill();
+    stroke(255, 248, 214, b.life * 235 * b.ratio);
+    strokeWeight(2.4 * b.life + 0.6);
+    ellipse(b.x, b.y, outerR * 1.15, outerR * 1.15);
+
+    noStroke();
+    fill(255, 253, 242, b.life * 245 * b.ratio);
+    circle(b.x, b.y, min(42, coreR * 0.45));
+    pop();
+  }
+}
+
+function spawnVictoryStars(x, y, count = 9, ratio = 1) {
+  const glowScale = max(0.35, ratio);
+  for (let i = 0; i < count; i++) {
+    const spreadAng = random(-PI * 0.88, -PI * 0.12);
+    const speed = random(3.2, 7.2);
+    victoryStars.push({
+      x: x + random(-14, 14),
+      y: y + random(-10, 10),
+      vx: cos(spreadAng) * speed + random(-0.8, 0.8),
+      vy: sin(spreadAng) * speed - random(0.8, 2.2),
+      gravity: random(0.14, 0.2),
+      bounce: random(0.46, 0.64),
+      floorY: min(height - 36, y + random(55, 155)),
+      outerR: random(6.5, 12.5),
+      innerR: random(2.8, 5.4),
+      rot: random(TWO_PI),
+      rotSpeed: random(-0.12, 0.12),
+      phase: random(TWO_PI),
+      life: 1.0,
+      decay: random(0.011, 0.017),
+      alphaScale: glowScale,
+      tintKind: i % 3,
+    });
+  }
+}
+
+function updateVictoryStars() {
+  for (let i = victoryStars.length - 1; i >= 0; i--) {
+    const st = victoryStars[i];
+    st.vy += st.gravity;
+    st.x += st.vx;
+    st.y += st.vy;
+    st.vx *= 0.992;
+    st.rot += st.rotSpeed;
+    st.phase += 0.14;
+    st.life -= st.decay;
+
+    if (st.y >= st.floorY && st.vy > 0) {
+      st.y = st.floorY;
+      st.vy = -abs(st.vy) * st.bounce;
+      st.vx *= 0.82;
+      st.rotSpeed *= 0.85;
+    }
+
+    if (st.life <= 0) {
+      victoryStars.splice(i, 1);
+      continue;
+    }
+
+    const twinkle = 0.78 + 0.22 * sin(st.phase);
+    const fade = pow(st.life, 0.85) * st.alphaScale * twinkle;
+    if (fade <= 0.01) continue;
+
+    push();
+    translate(st.x, st.y);
+    const ctx = drawingContext;
+    const haloR = st.outerR * 2.55;
+    const grad = ctx.createRadialGradient(0, 0, 1, 0, 0, haloR);
+    if (st.tintKind === 0) {
+      grad.addColorStop(0, `rgba(255, 244, 198, ${0.42 * fade})`);
+      grad.addColorStop(0.55, `rgba(252, 214, 134, ${0.15 * fade})`);
+    } else if (st.tintKind === 1) {
+      grad.addColorStop(0, `rgba(255, 232, 184, ${0.4 * fade})`);
+      grad.addColorStop(0.55, `rgba(244, 194, 152, ${0.14 * fade})`);
+    } else {
+      grad.addColorStop(0, `rgba(255, 248, 224, ${0.42 * fade})`);
+      grad.addColorStop(0.55, `rgba(218, 226, 255, ${0.14 * fade})`);
+    }
+    grad.addColorStop(1, "rgba(255, 244, 198, 0)");
+    ctx.save();
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(0, 0, haloR, 0, TWO_PI);
+    ctx.fill();
+    ctx.restore();
+
+    rotate(st.rot);
+    noStroke();
+    fill(255, 241, 190, 235 * fade);
+    drawCuteStarShape(st.outerR, st.innerR, 5);
+    fill(255, 252, 238, 220 * fade);
+    circle(0, 0, st.innerR * 0.9);
+    pop();
+  }
+}
+
 function isMiddleFingerEasterEgg(hand) {
   if (!hand || !hand.points || hand.points.length < 21 || !hand.isWebcam) {
     return false;
@@ -1656,15 +1949,15 @@ function spawnHeartLightEffect(x, y, ratio) {
 
 function spawnBirdLightEffect(x, y, ratio) {
   const feathers = [];
-  for (let i = 0; i < 20; i++) {
+  for (let i = 0; i < 24; i++) {
     const dir = i % 2 === 0 ? -1 : 1;
     feathers.push({
-      x: x + dir * random(10, 75),
-      y: y + random(-16, 16),
-      vx: dir * random(0.5, 1.8) + random(-0.25, 0.25),
-      vy: random(-2.0, -0.6),
-      len: random(9, 18),
-      ang: dir * random(0.2, 0.6),
+      x: x + dir * random(8, 82),
+      y: y + random(-18, 18),
+      vx: dir * random(0.6, 2.1) + random(-0.25, 0.25),
+      vy: random(-2.2, -0.6),
+      len: random(11, 22),
+      ang: dir * random(0.2, 0.65),
     });
   }
   jointLightEffects.push({
@@ -1692,8 +1985,19 @@ function spawnMiddleFingerSparks(x, y) {
 }
 
 function updateJointAndEasterEffects(hand, ratio) {
-  if (lampOn && hand && hand.points && hand.points[12]) {
+  if (lampOn && hand && hand.points && hand.center) {
+    if (isVictorySign(hand) && millis() - lastVictoryStarTime > 950) {
+      lastVictoryStarTime = millis();
+      const vx = (hand.points[8].x + hand.points[12].x) * 0.5;
+      const vy = (hand.points[8].y + hand.points[12].y) * 0.5;
+      spawnVictoryStars(vx, vy, 9, ratio);
+      recordNodEffect("v_star", vx, vy, 9);
+      broadcastHandState(hand, "victory_stars");
+      setWhisper("victory stars");
+    }
+
     if (
+      hand.points[12] &&
       isMiddleFingerEasterEgg(hand) &&
       millis() - lastMiddleFingerTime > 2200
     ) {
@@ -1705,7 +2009,7 @@ function updateJointAndEasterEffects(hand, ratio) {
     }
   }
 
-  // 상대방이 실제로 접속해 함께 있을 때만 합작 하트·새 이펙트 발생
+  // 상대방이 실제로 접속해 함께 있을 때만 합작 제스처 발동
   const canTriggerJointEffect =
     lampOn &&
     ratio > 0 &&
@@ -1713,10 +2017,61 @@ function updateJointAndEasterEffects(hand, ratio) {
     peerConnected &&
     friendHand.hasRemote &&
     hand &&
-    hand.center;
+    hand.center &&
+    hand.points &&
+    hand.points[0] &&
+    hand.points[8];
 
   if (canTriggerJointEffect) {
-    const threshold = min(width, height) * 0.16;
+    const minDim = min(width, height);
+    const myIndex = hand.points[8];
+    const friendIndex = createVector(friendHand.indexX, friendHand.indexY);
+    const dIndexTips = dist(myIndex.x, myIndex.y, friendIndex.x, friendIndex.y);
+
+    // 2. 상대방과 검지 손가락끼리 닿았을 때 -> 강한 빛이 퍼져나옴
+    if (
+      dIndexTips < max(34, minDim * 0.068) &&
+      millis() - lastIndexTouchTime > 1200
+    ) {
+      lastIndexTouchTime = millis();
+      const tx = (myIndex.x + friendIndex.x) * 0.5;
+      const ty = (myIndex.y + friendIndex.y) * 0.5;
+      overlapPulse = max(overlapPulse, 1.0);
+      spawnIndexTouchStrongLight(tx, ty, ratio);
+      recordNodEffect("index_touch", tx, ty, 16);
+      broadcastHandState(hand, "index_touch");
+      setWhisper("index light");
+    }
+
+    // 3. 상대방과 손목이 겹쳐 X자로 크로스되었을 때 -> 새 깃털
+    const myWrist = hand.points[0];
+    const friendWrist = createVector(friendHand.wristX, friendHand.wristY);
+    const dWrists = dist(myWrist.x, myWrist.y, friendWrist.x, friendWrist.y);
+    const myAxis = p5.Vector.sub(hand.points[9] || hand.center, myWrist);
+    const friendAxis = createVector(
+      friendHand.x - friendHand.wristX,
+      friendHand.y - friendHand.wristY,
+    );
+    const crossMag = abs(myAxis.x * friendAxis.y - myAxis.y * friendAxis.x);
+    const normMag = max(1, myAxis.mag() * friendAxis.mag());
+    const sinAngleBetweenHands = crossMag / normMag;
+
+    if (
+      dWrists < max(56, minDim * 0.115) &&
+      sinAngleBetweenHands > 0.34 &&
+      millis() - lastWristCrossTime > 1600
+    ) {
+      lastWristCrossTime = millis();
+      const wx = (myWrist.x + friendWrist.x) * 0.5;
+      const wy = (myWrist.y + friendWrist.y) * 0.5;
+      overlapPulse = max(overlapPulse, 0.85);
+      spawnBirdLightEffect(wx, wy, ratio);
+      recordNodEffect("bird", wx, wy, 1);
+      broadcastHandState(hand, "wrist_cross");
+      setWhisper("feather shadow");
+    }
+
+    // 4. 손모양을 구부려 하트 반쪽을 만들었을 때 상대방과 손을 겹쳐 하트를 만들면 -> 하트모양 효과
     const dHands = dist(
       hand.center.x,
       hand.center.y,
@@ -1725,33 +2080,26 @@ function updateJointAndEasterEffects(hand, ratio) {
     );
     const mx = (hand.center.x + friendHand.x) * 0.5;
     const my = (hand.center.y + friendHand.y) * 0.5;
+    const myHalfHeart = isHalfHeartPose(hand);
+    const friendHalfHeart = Boolean(friendHand.isHalfHeart);
 
-    if (dHands < threshold * 0.9 && millis() - lastHeartEffectTime > 2800) {
+    if (
+      myHalfHeart &&
+      (friendHalfHeart || dHands < max(78, minDim * 0.155)) &&
+      dHands < max(115, minDim * 0.22) &&
+      millis() - lastHeartEffectTime > 2400
+    ) {
       lastHeartEffectTime = millis();
+      overlapPulse = max(overlapPulse, 1.0);
       spawnHeartLightEffect(mx, my, ratio);
       recordNodEffect("heart", mx, my, 1);
       broadcastHandState(hand, "joint_heart");
+      setWhisper("heart shadow");
     }
-
-    if (dHands < threshold * 1.35) {
-      const spanY = abs(hand.center.y - friendHand.y);
-      if (
-        prevWingSpanY !== null &&
-        abs(spanY - prevWingSpanY) > 14 &&
-        millis() - lastBirdEffectTime > 1800
-      ) {
-        lastBirdEffectTime = millis();
-        spawnBirdLightEffect(mx, my, ratio);
-        recordNodEffect("bird", mx, my, 1);
-        broadcastHandState(hand, "joint_bird");
-      }
-      prevWingSpanY = spanY;
-    } else {
-      prevWingSpanY = null;
-    }
-  } else {
-    prevWingSpanY = null;
   }
+
+  updateIndexTouchBursts();
+  updateVictoryStars();
 
   for (let i = jointLightEffects.length - 1; i >= 0; i--) {
     const ef = jointLightEffects[i];
@@ -2192,12 +2540,20 @@ function updateFriendShadow(ratio) {
   if (friendHand.hasRemote && millis() - lastPeerSeenTime < 12000) {
     friendHand.x = lerp(friendHand.x, friendHand.targetX, 0.28);
     friendHand.y = lerp(friendHand.y, friendHand.targetY, 0.28);
+    friendHand.wristX = lerp(friendHand.wristX, friendHand.targetWristX, 0.28);
+    friendHand.wristY = lerp(friendHand.wristY, friendHand.targetWristY, 0.28);
+    friendHand.indexX = lerp(friendHand.indexX, friendHand.targetIndexX, 0.28);
+    friendHand.indexY = lerp(friendHand.indexY, friendHand.targetIndexY, 0.28);
     friendHand.tilt = lerp(friendHand.tilt, friendHand.targetTilt, 0.25);
     friendHand.scale = lerp(friendHand.scale, friendHand.targetScale, 0.2);
   } else {
     friendHand.hasRemote = false;
     friendHand.x = width / 2 + cos(friendHand.t) * 60;
     friendHand.y = height / 2 + sin(friendHand.t * 0.85) * 42;
+    friendHand.wristX = friendHand.x;
+    friendHand.wristY = friendHand.y + 42;
+    friendHand.indexX = friendHand.x;
+    friendHand.indexY = friendHand.y - 48;
     friendHand.tilt = PI + sin(friendHand.t * 0.7) * 0.2;
     friendHand.scale = 1.45;
   }
@@ -2656,11 +3012,9 @@ function drawTopRightMailboxLogo() {
   strokeCap(ROUND);
   strokeJoin(ROUND);
 
-  // 통통한 기둥과 둥근 받침
   line(0, 5, 0, 15.5);
   line(-5.5, 15.5, 5.5, 15.5);
 
-  // 둥근 아치형 포스트박스 몸체
   fill(bodyFill);
   const ctx = drawingContext;
   ctx.beginPath();
@@ -2668,7 +3022,6 @@ function drawTopRightMailboxLogo() {
   ctx.fill();
   ctx.stroke();
 
-  // 부드러운 하이라이트 & 귀여운 투입구 슬릿
   noFill();
   stroke(255, 250, 244, isLit ? 150 : 65);
   strokeWeight(1.2);
@@ -2678,7 +3031,6 @@ function drawTopRightMailboxLogo() {
   strokeWeight(1.5);
   line(-8, -1.5, 1, -1.5);
 
-  // 동글봉글한 깃발 포인트
   const flagWag = hasUnreadNod ? sin(frameCount * 0.22) * 1.4 : 0;
   stroke(255, 166, 146, 235);
   strokeWeight(1.7);
@@ -2834,7 +3186,6 @@ function drawSandTrail(trailArr, maxAlpha, nowMs = millis()) {
     const remaining = max(0, 1 - age / TRAIL_LIFETIME_MS);
     if (remaining <= 0) continue;
 
-    // 5초가 가까워질수록 마지막 1.2초 동안 스르르 옅어지며 사라짐
     const fadeTail = constrain(remaining / 0.24, 0, 1);
     const strokeRatio = i / trailArr.length;
     const a = (maxAlpha / 255) * pow(fadeTail, 1.35) * 210;
@@ -2988,6 +3339,20 @@ function keyPressed() {
     spawnMiddleFingerSparks(ex, ey);
     recordNodEffect("spark", ex, ey, 28);
     broadcastEffect("spark", ex, ey, 28, 0);
+  } else if (key === "5") {
+    if (!lampOn) turnLampOn({ broadcast: true });
+    const ex = width * 0.5;
+    const ey = height * 0.46;
+    spawnVictoryStars(ex, ey, 9, 1);
+    recordNodEffect("v_star", ex, ey, 9);
+    broadcastEffect("v_star", ex, ey, 9, 0);
+  } else if (key === "6") {
+    if (!lampOn) turnLampOn({ broadcast: true });
+    const ex = width * 0.5;
+    const ey = height * 0.46;
+    spawnIndexTouchStrongLight(ex, ey, 1);
+    recordNodEffect("index_touch", ex, ey, 16);
+    broadcastEffect("index_touch", ex, ey, 16, 0);
   } else if (key === "p" || key === "P") {
     manualPointingActive = !manualPointingActive;
   } else if (key === "m" || key === "M") {
@@ -3000,6 +3365,8 @@ function keyPressed() {
     friendTrail = [];
     sandParticles = [];
     lightRays = [];
+    victoryStars = [];
+    indexTouchBursts = [];
     jointLightEffects = [];
     sparkParticles = [];
   }
