@@ -6,7 +6,7 @@ const REALTIME_CONFIG = {
   supabaseUrl: "https://hxvxpkhlrxvushlvtrzy.supabase.co",
   supabaseAnonKey:
     "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Imh4dnhwa2hscnh2dXNobHZ0cnp5Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTYwMDQxNDAsImV4cCI6MjExMTU4MDE0MH0.QIfSoeZaD93kv8q-atg1uLfeLC8csfofIj82XveeDdI",
-  sendIntervalMs: 160,
+  sendIntervalMs: 140,
   heartbeatIntervalMs: 6000,
 };
 
@@ -30,6 +30,7 @@ let lastPeerSeenTime = 0;
 let lastBroadcastTime = 0;
 let lastTrailBroadcastTime = 0;
 let lastHeartbeatSentTime = 0;
+let lastSentPoseSignature = "";
 
 // ==========================================
 // 2. 카메라 & 손 관절 상태 (조명 상태와 연동)
@@ -1053,8 +1054,8 @@ function initMediaPipeHands() {
   handsModel.setOptions({
     maxNumHands: 1,
     modelComplexity: 1,
-    minDetectionConfidence: 0.65,
-    minTrackingConfidence: 0.65,
+    minDetectionConfidence: 0.62,
+    minTrackingConfidence: 0.62,
   });
   handsModel.onResults((results) => {
     if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
@@ -1169,7 +1170,7 @@ function isHandFistClosed(hand) {
   const dMiddle = dist(wrist.x, wrist.y, pts[12].x, pts[12].y) / palmSize;
   const dRing = dist(wrist.x, wrist.y, pts[16].x, pts[16].y) / palmSize;
   const dPinky = dist(wrist.x, wrist.y, pts[20].x, pts[20].y) / palmSize;
-  return dIndex < 1.18 && dMiddle < 1.18 && dRing < 1.18 && dPinky < 1.25;
+  return dIndex < 1.22 && dMiddle < 1.22 && dRing < 1.22 && dPinky < 1.28;
 }
 
 function isVSignPose(hand) {
@@ -1185,11 +1186,11 @@ function isVSignPose(hand) {
   const dPinky = dist(wrist.x, wrist.y, pts[20].x, pts[20].y) / palmSize;
   const tipSpread = dist(pts[8].x, pts[8].y, pts[12].x, pts[12].y) / palmSize;
   return (
-    dIndex > 1.35 &&
-    dMiddle > 1.35 &&
-    dRing < 1.3 &&
-    dPinky < 1.32 &&
-    tipSpread > 0.28
+    dIndex > 1.3 &&
+    dMiddle > 1.3 &&
+    dRing < 1.38 &&
+    dPinky < 1.4 &&
+    tipSpread > 0.24
   );
 }
 
@@ -1205,16 +1206,16 @@ function isHalfHeartPose(hand) {
   const dRing = dist(wrist.x, wrist.y, pts[16].x, pts[16].y) / palmSize;
   const dPinky = dist(wrist.x, wrist.y, pts[20].x, pts[20].y) / palmSize;
   const fingersCurvedArch =
-    dIndex >= 0.72 &&
-    dIndex <= 1.56 &&
-    dMiddle >= 0.7 &&
-    dMiddle <= 1.52 &&
-    dRing >= 0.68 &&
-    dRing <= 1.48 &&
-    dPinky >= 0.65 &&
-    dPinky <= 1.45;
+    dIndex >= 0.65 &&
+    dIndex <= 1.65 &&
+    dMiddle >= 0.65 &&
+    dMiddle <= 1.62 &&
+    dRing >= 0.62 &&
+    dRing <= 1.58 &&
+    dPinky >= 0.6 &&
+    dPinky <= 1.55;
   const tipDist = dist(pts[8].x, pts[8].y, pts[12].x, pts[12].y) / palmSize;
-  return fingersCurvedArch && tipDist < 0.85;
+  return fingersCurvedArch && tipDist < 1.05;
 }
 
 function pruneExpiredTrail(trailArr, now = millis()) {
@@ -1340,7 +1341,10 @@ function initRealtimeRoom() {
       if (typeof payload.fistCharge === "number") {
         friendHand.fistCharge = constrain(payload.fistCharge, 0, 1);
         friendWarmthGlow = max(friendWarmthGlow, friendHand.fistCharge * 0.75);
+      } else if (!payload.isFistClosed) {
+        friendHand.fistCharge = 0;
       }
+
       friendHand.isFistClosed = Boolean(payload.isFistClosed);
       friendHand.isPointing = Boolean(payload.isPointing);
       friendHand.isHalfHeart = Boolean(payload.isHalfHeart);
@@ -1418,15 +1422,6 @@ function initRealtimeRoom() {
 
 function broadcastHandState(hand, gestureName = null) {
   if (!realtimeChannel || !channelSubscribed || !hand || !hand.center) return;
-  const now = millis();
-  if (
-    !gestureName &&
-    now - lastBroadcastTime < REALTIME_CONFIG.sendIntervalMs
-  ) {
-    return;
-  }
-  lastBroadcastTime = now;
-
   const wristPt = hand.points && hand.points[0] ? hand.points[0] : hand.center;
   const indexPt = hand.points && hand.points[8] ? hand.points[8] : hand.center;
 
@@ -1434,6 +1429,22 @@ function broadcastHandState(hand, gestureName = null) {
   const pointing = !fistClosed && isIndexPointing(hand);
   const vSign = !fistClosed && !pointing && isVSignPose(hand);
   const halfHeart = !fistClosed && !pointing && !vSign && isHalfHeartPose(hand);
+
+  const poseSig = `${fistClosed ? 1 : 0}${pointing ? 1 : 0}${vSign ? 1 : 0}${
+    halfHeart ? 1 : 0
+  }`;
+  const poseChanged = poseSig !== lastSentPoseSignature;
+
+  const now = millis();
+  if (
+    !gestureName &&
+    !poseChanged &&
+    now - lastBroadcastTime < REALTIME_CONFIG.sendIntervalMs
+  ) {
+    return;
+  }
+  lastBroadcastTime = now;
+  lastSentPoseSignature = poseSig;
 
   realtimeChannel.send({
     type: "broadcast",
@@ -1921,7 +1932,7 @@ function isIndexPointing(hand) {
   let dMiddle = dist(wrist.x, wrist.y, pts[12].x, pts[12].y) / palmSize;
   let dRing = dist(wrist.x, wrist.y, pts[16].x, pts[16].y) / palmSize;
   let dPinky = dist(wrist.x, wrist.y, pts[20].x, pts[20].y) / palmSize;
-  return dIndex > 1.45 && dMiddle < 1.3 && dRing < 1.3 && dPinky < 1.35;
+  return dIndex > 1.42 && dMiddle < 1.32 && dRing < 1.32 && dPinky < 1.38;
 }
 
 function getPointingTrailPos(hand) {
@@ -2198,14 +2209,14 @@ function computeConvexHull(points) {
 function updateFriendShadow(ratio) {
   friendHand.t += 0.012;
   if (friendHand.hasRemote && millis() - lastPeerSeenTime < 18000) {
-    friendHand.x = lerp(friendHand.x, friendHand.targetX, 0.34);
-    friendHand.y = lerp(friendHand.y, friendHand.targetY, 0.34);
-    friendHand.wristX = lerp(friendHand.wristX, friendHand.targetWristX, 0.34);
-    friendHand.wristY = lerp(friendHand.wristY, friendHand.targetWristY, 0.34);
-    friendHand.indexX = lerp(friendHand.indexX, friendHand.targetIndexX, 0.34);
-    friendHand.indexY = lerp(friendHand.indexY, friendHand.targetIndexY, 0.34);
-    friendHand.tilt = lerp(friendHand.tilt, friendHand.targetTilt, 0.3);
-    friendHand.scale = lerp(friendHand.scale, friendHand.targetScale, 0.28);
+    friendHand.x = lerp(friendHand.x, friendHand.targetX, 0.36);
+    friendHand.y = lerp(friendHand.y, friendHand.targetY, 0.36);
+    friendHand.wristX = lerp(friendHand.wristX, friendHand.targetWristX, 0.36);
+    friendHand.wristY = lerp(friendHand.wristY, friendHand.targetWristY, 0.36);
+    friendHand.indexX = lerp(friendHand.indexX, friendHand.targetIndexX, 0.36);
+    friendHand.indexY = lerp(friendHand.indexY, friendHand.targetIndexY, 0.36);
+    friendHand.tilt = lerp(friendHand.tilt, friendHand.targetTilt, 0.32);
+    friendHand.scale = lerp(friendHand.scale, friendHand.targetScale, 0.3);
   } else {
     friendHand.hasRemote = false;
     friendHand.x = width / 2 + cos(friendHand.t) * 60;
@@ -2218,15 +2229,29 @@ function updateFriendShadow(ratio) {
     friendHand.scale = 1.45;
   }
 
+  const remoteIsFist = Boolean(
+    friendHand.isFistClosed || friendHand.fistCharge > 0.35,
+  );
+  const remoteIsPointing = Boolean(friendHand.isPointing && !remoteIsFist);
+  const remoteIsVSign = Boolean(
+    friendHand.isVSign && !remoteIsFist && !remoteIsPointing,
+  );
+  const remoteIsHalfHeart = Boolean(
+    friendHand.isHalfHeart &&
+    !remoteIsFist &&
+    !remoteIsPointing &&
+    !remoteIsVSign,
+  );
+
   let fPts = buildPoseHand(
     friendHand.x,
     friendHand.y,
     friendHand.hasRemote ? friendHand.tilt : PI + sin(friendHand.t * 0.7) * 0.2,
     {
-      isFist: friendHand.isFistClosed || friendHand.fistCharge > 0.35,
-      isPointing: friendHand.isPointing,
-      isHalfHeart: friendHand.isHalfHeart,
-      isVSign: friendHand.isVSign,
+      isFist: remoteIsFist,
+      isPointing: remoteIsPointing,
+      isHalfHeart: remoteIsHalfHeart,
+      isVSign: remoteIsVSign,
     },
     friendHand.scale,
   );
@@ -2234,10 +2259,10 @@ function updateFriendShadow(ratio) {
   renderTrueHandShadow({ points: fPts, center: fCenter }, 0.78 * ratio, true);
 
   if (friendHand.hasRemote && ratio > 0.01) {
-    if (friendHand.isHalfHeart && frameCount % 12 === 0) {
+    if (remoteIsHalfHeart && frameCount % 12 === 0) {
       spawnHeartEffect(friendHand.x, friendHand.y - 16, ratio, 0.92);
     }
-    if (friendHand.isVSign && frameCount % 12 === 0) {
+    if (remoteIsVSign && frameCount % 12 === 0) {
       spawnVStarEffect(friendHand.x, friendHand.y - 36, ratio, 0.95);
     }
   }
