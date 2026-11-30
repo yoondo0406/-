@@ -1721,11 +1721,11 @@ function isVictorySign(hand) {
   const dPinky = dist(wrist.x, wrist.y, pts[20].x, pts[20].y) / palmSize;
   const vSpread = dist(pts[8].x, pts[8].y, pts[12].x, pts[12].y) / palmSize;
   return (
-    dIndex > 1.42 &&
-    dMiddle > 1.42 &&
-    dRing < 1.24 &&
-    dPinky < 1.28 &&
-    vSpread > 0.24
+    dIndex > 1.28 &&
+    dMiddle > 1.28 &&
+    dRing < 1.36 &&
+    dPinky < 1.4 &&
+    vSpread > 0.16
   );
 }
 
