@@ -4,7 +4,8 @@
 const REALTIME_CONFIG = {
   enabled: true,
   supabaseUrl: "https://hxvxpkhlrxvushlvtrzy.supabase.co",
-  supabaseAnonKey: "sb_publishable_E6m0WuH1V5XjfOKAhjhMQ_PZZZT_io",
+  supabaseAnonKey:
+    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Imh4dnhwa2hscnh2dXNobHZ0cnp5Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTYwMDQxNDAsImV4cCI6MjExMTU4MDE0MH0.QIfSoeZaD93kv8q-atg1uLfeLC8csfofIj82XveeDdI",
   sendIntervalMs: 160,
   heartbeatIntervalMs: 6000,
 };
